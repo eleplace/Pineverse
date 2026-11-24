@@ -258,11 +258,12 @@ function JobDetailsModal({ job, onClose }) {
   return (
     <div onClick={onClose} style={{ position: "fixed", inset: 0, zIndex: 1000, display: "flex", justifyContent: "center", alignItems: "center", padding: 18, background: "rgba(0,0,0,.58)", backdropFilter: "blur(5px)" }}>
       <div role="dialog" aria-modal="true" aria-label="Job details" onClick={(event) => event.stopPropagation()} style={{ width: "min(850px, 100%)", maxHeight: "90vh", display: "flex", flexDirection: "column", overflow: "hidden", background: colors.cardBg, color: colors.textPrimary, border: `1px solid ${colors.borderMid}`, borderRadius: 20, boxShadow: "0 24px 80px rgba(0,0,0,.28)" }}>
+        <style>{`.job-details-scroll { scrollbar-width: thin; scrollbar-color: ${colors.accentPrimary} ${colors.inputBg}; } .job-details-scroll::-webkit-scrollbar { width: 6px; } .job-details-scroll::-webkit-scrollbar-track { background: ${colors.inputBg}; border-radius: 999px; } .job-details-scroll::-webkit-scrollbar-thumb { background: ${colors.accentPrimary}; border-radius: 999px; border: 1px solid ${colors.inputBg}; } .job-details-scroll::-webkit-scrollbar-thumb:hover { background: ${colors.accentQuaternary}; }`}</style>
         <div style={{ display: "flex", alignItems: "center", gap: 14, padding: "18px 22px", borderBottom: `1px solid ${colors.borderRow}` }}>
           <div style={{ flex: 1, minWidth: 0 }}><div style={{ color: colors.textFaint, fontSize: 10, fontFamily: "monospace", letterSpacing: ".08em", textTransform: "uppercase" }}>Customer & job details</div><h2 style={{ margin: "4px 0 0", fontSize: 19, color: colors.textPrimary }}>{name}</h2></div>
           <button type="button" onClick={onClose} aria-label="Close job details" style={{ width: 36, height: 36, display: "grid", placeItems: "center", borderRadius: 10, border: `1px solid ${colors.borderInput}`, background: colors.inputBg, color: colors.textSecondary, cursor: "pointer" }}><X size={17} /></button>
         </div>
-        <div style={{ padding: "18px 22px", overflowY: "auto" }}>
+        <div className="job-details-scroll" style={{ padding: "18px 22px", overflowY: "auto" }}>
           {detailLoading && <p role="status" style={{ margin: "0 0 12px", color: colors.textMuted, fontSize: 12 }}>Loading latest customer and job details…</p>}
           {detailError && <p role="alert" style={{ margin: "0 0 12px", padding: 10, borderRadius: 9, background: colors.chipRejectedBg, color: colors.chipRejectedColor, fontSize: 12 }}>Could not refresh from getLocation: {detailError}. Showing available list data.</p>}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 8, marginBottom: 18 }}>

@@ -84,7 +84,7 @@ import { BASE_URL as API_BASE_URL, BASE_URL2 } from "../api/config";
 //       style={{
 //         background: "#1A2421",
 //         border: "1px solid rgba(92,255,103,0.1)",
-//         cursor: "default",
+//         cursor: onClick ? "pointer" : "default",
 //       }}
 //       onMouseEnter={(e) =>
 //         (e.currentTarget.style.borderColor = "rgba(92,255,103,0.28)")
@@ -245,7 +245,6 @@ function startOfLocalDay(date) {
 //   const [subsDone, setSubsDone] = useState(false); // subscription checks finished?
 //   const [search, setSearch] = useState("");
 //   const [filter, setFilter] = useState("all");
-//   const navigate = useNavigate();
 //   const [totalJobs, setTotalJobs] = useState(0);
 //   useEffect(() => {
 //     let cancelled = false;
@@ -475,7 +474,8 @@ function startOfLocalDay(date) {
 //   const filterButtons = [
 //     { key: "all", label: "All" },
 //     { key: "kyc", label: "KYC Done" },
-//     { key: "nokyc", label: "Pending KYC" },
+//     { key: "pending", label: "Pending KYC" },
+//     { key: "rejected", label: "KYC Rejected" },
 //     { key: "paid", label: "Paid" },
 //     { key: "unpaid", label: "Unpaid" },
 //   ];
@@ -508,13 +508,13 @@ function startOfLocalDay(date) {
 //         {/* Stat Cards */}
 //         <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-4 mb-10">
 //           {stats.map((s) => (
-//             <StatCard key={s.title} {...s} loading={loading || s.subsLoading} />
+//             <StatCard key={s.title} {...s} loading={loading || s.subsLoading} onClick={() => handleStatClick(s.action)} />
 //           ))}
 //         </div>
 
 //         {/* Vendor Table */}
 //         <div
-//           className="rounded-2xl overflow-hidden"
+//           id="vendor-directory"
 //           style={{
 //             background: "#1A2421",
 //             border: "1px solid rgba(92,255,103,0.1)",
@@ -841,16 +841,21 @@ async function limitConcurrency(tasks, limit = 8) {
 }
 
 // ─── Stat Card ────────────────────────────────────────────────────────────────
-function StatCard({ title, count, growth, icon: Icon, accentColor, loading }) {
+function StatCard({ title, count, growth, icon: Icon, accentColor, loading, onClick }) {
   const { colors } = useTheme();
 
   return (
-    <div
-      className="relative rounded-2xl p-5 overflow-hidden transition-all duration-200"
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={`Open ${title} results`}
+      className="relative rounded-2xl p-5 overflow-hidden transition-all duration-200 text-left w-full"
       style={{
         background: colors.cardBg,
         border: `1px solid ${colors.borderSubtle}`,
-        cursor: "default",
+        cursor: onClick ? "pointer" : "default",
+        color: "inherit",
+        fontFamily: "inherit",
         transition: "background 0.25s ease, border-color 0.25s ease",
       }}
       onMouseEnter={(e) =>
@@ -905,7 +910,7 @@ function StatCard({ title, count, growth, icon: Icon, accentColor, loading }) {
       </div>
 
       <style>{`@keyframes pulse { 0%,100%{opacity:.4} 50%{opacity:.85} }`}</style>
-    </div>
+    </button>
   );
 }
 
@@ -1009,6 +1014,25 @@ export default function Dashboard() {
   const [totalJobs, setTotalJobs] = useState(0);
   const navigate = useNavigate();
 
+  const handleStatClick = (action) => {
+    if (action === "jobs") {
+      navigate("/AllJobs");
+      return;
+    }
+    if (action === "bids") {
+      navigate("/AllBidsScreen");
+      return;
+    }
+
+    setFilter(action || "all");
+    requestAnimationFrame(() => {
+      document.getElementById("vendor-directory")?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+    });
+  };
+
   // ── Fetch vendors + subscription status ───────────────────────────────────
   useEffect(() => {
     let cancelled = false;
@@ -1110,6 +1134,7 @@ export default function Dashboard() {
     return [
       {
         title: "Total Vendors",
+        action: "all",
         count: vendors.length,
         growth: "+6 this month",
         icon: Users,
@@ -1117,6 +1142,7 @@ export default function Dashboard() {
       },
       {
         title: "KYC Verified",
+        action: "kyc",
         count: kycVerified,
         growth: "+7 this month",
         icon: ShieldCheck,
@@ -1124,6 +1150,7 @@ export default function Dashboard() {
       },
       {
         title: "Pending KYC",
+        action: "pending",
         count: kycPending,
         growth: "+5 this month",
         icon: ShieldOff,
@@ -1131,6 +1158,7 @@ export default function Dashboard() {
       },
       {
         title: "KYC Rejected",
+        action: "rejected",
         count: kycRejected,
         growth: "—",
         icon: ShieldOff,
@@ -1138,6 +1166,7 @@ export default function Dashboard() {
       },
       {
         title: "Paid Subscriptions",
+        action: "paid",
         count: paid,
         growth: "+3 this month",
         icon: CreditCard,
@@ -1146,6 +1175,7 @@ export default function Dashboard() {
       },
       {
         title: "Unpaid Subscriptions",
+        action: "unpaid",
         count: unpaid,
         growth: "+9 this month",
         icon: XCircle,
@@ -1154,6 +1184,7 @@ export default function Dashboard() {
       },
       {
         title: "All Jobs",
+        action: "jobs",
         count: totalJobs || 0,
         growth: "—",
         icon: Briefcase,
@@ -1161,6 +1192,7 @@ export default function Dashboard() {
       },
       {
         title: "All Bids",
+        action: "bids",
         count: 0,
         growth: "—",
         icon: Gavel,
@@ -1187,8 +1219,11 @@ export default function Dashboard() {
           case "kyc":
             matchFilter = p.kycstatus === 1;
             break;
-          case "nokyc":
-            matchFilter = p.kycstatus === 0 || p.kycstatus === 2;
+          case "pending":
+            matchFilter = p.kycstatus === 0;
+            break;
+          case "rejected":
+            matchFilter = p.kycstatus === 2;
             break;
           case "paid":
             matchFilter = item.subscription_status === "paid";
@@ -1236,7 +1271,8 @@ export default function Dashboard() {
   const filterButtons = [
     { key: "all", label: "All" },
     { key: "kyc", label: "KYC Done" },
-    { key: "nokyc", label: "Pending KYC" },
+    { key: "pending", label: "Pending KYC" },
+    { key: "rejected", label: "KYC Rejected" },
     { key: "paid", label: "Paid" },
     { key: "unpaid", label: "Unpaid" },
   ];
@@ -1277,12 +1313,13 @@ export default function Dashboard() {
         {/* Stat Cards */}
         <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-4 mb-10">
           {stats.map((s) => (
-            <StatCard key={s.title} {...s} loading={loading || s.subsLoading} />
+            <StatCard key={s.title} {...s} loading={loading || s.subsLoading} onClick={() => handleStatClick(s.action)} />
           ))}
         </div>
   
         {/* Vendor Table */}
         <div
+          id="vendor-directory"
           className="rounded-2xl overflow-hidden"
           style={{
             background: colors.cardBg,
