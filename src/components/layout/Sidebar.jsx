@@ -62,12 +62,12 @@ const menuItems = [
         role: ["Admin"],
       },
 
-      {
-        name: "Add Employee",
-        icon: Users,
-        path: "/add-employee",
-        role: ["Admin"],
-      },
+      // {
+      //   name: "Add Employee",
+      //   icon: Users,
+      //   path: "/add-employee",
+      //   role: ["Admin"],
+      // },
     ],
   },
 
