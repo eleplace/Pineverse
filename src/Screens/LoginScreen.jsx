@@ -159,14 +159,14 @@ export default function LoginScreen() {
           }}
         >
           {/* LOGO */}
-
+{/* 
           <div className="flex justify-center mb-6">
             <img
               src={Logo}
               alt="PineVerse"
               className="w-44 h-auto object-contain"
             />
-          </div>
+          </div> */}
 
           {/* HEADING */}
 
