@@ -1,185 +1,437 @@
 import { useState } from "react";
-import { Eye, EyeOff, Lock, Phone, KeyRound } from "lucide-react";
-import { useNavigate } from "react-router-dom";
+import {
+  Eye,
+  EyeOff,
+  Lock,
+  Phone,
+  Sun,
+  Moon,
+  Loader2,
+  AlertCircle,
+  ArrowRight,
+  X,
+  ShieldCheck,
+} from "lucide-react";
 
-import { loginApi, forgotPasswordApi } from "../services/authApi";
+import { useNavigate } from "react-router-dom";
+import { loginApi } from "../services/authApi";
 import { useAuth } from "../context/AuthContext";
+import { useTheme } from "../context/ThemeContext";
+
+import Logo from "../assets/images/pineLogo.png";
 
 export default function LoginScreen() {
   const navigate = useNavigate();
 
   const { login } = useAuth();
 
+  const { theme, toggleTheme } = useTheme();
+
+  const isDark = theme === "dark";
+
   const [number, setNumber] = useState("");
-
   const [password, setPassword] = useState("");
-
   const [showPassword, setShowPassword] = useState(false);
-
   const [loading, setLoading] = useState(false);
-
   const [error, setError] = useState("");
-
-  // Forgot Password States
 
   const [showForgot, setShowForgot] = useState(false);
 
-  const [forgotNumber, setForgotNumber] = useState("");
+  // THEME COLORS
 
-  const [newPassword, setNewPassword] = useState("");
-
-  const [forgotMessage, setForgotMessage] = useState("");
+  const colors = {
+    background: isDark ? "#021616" : "#F3F7F7",
+    card: isDark ? "#052727" : "#FFFFFF",
+    input: isDark ? "#021616" : "#F8FAFC",
+    border: isDark ? "#164747" : "#DDE5E7",
+    text: isDark ? "#FFFFFF" : "#142B2B",
+    secondary: isDark ? "#94A3B8" : "#64748B",
+    primary: "#1DA3A3",
+    primaryText: isDark ? "#021616" : "#FFFFFF",
+  };
 
   // LOGIN
 
-  const handleLogin = async () => {
+  const handleLogin = async (e) => {
+    e?.preventDefault();
+
+    if (loading) return;
+
     setError("");
 
     if (!number || !password) {
-      setError("Mobile number and password required");
-
+      setError("Mobile number and password are required.");
       return;
     }
 
-    setLoading(true);
+    if (!/^[0-9]{10}$/.test(number)) {
+      setError("Please enter a valid 10-digit mobile number.");
+      return;
+    }
 
-    const response = await loginApi(number, password);
+    try {
+      setLoading(true);
 
-    setLoading(false);
+      const response = await loginApi(number, password);
 
-    if (response.status) {
-      login(response);
+      if (response.status) {
+        login(response);
 
-      navigate("/");
-    } else {
-      setError(response.message);
+        navigate("/", {
+          replace: true,
+        });
+      } else {
+        setError(response.message || "Invalid login credentials.");
+      }
+    } catch (err) {
+      setError("Unable to connect to the server. Please try again.");
+    } finally {
+      setLoading(false);
     }
   };
 
-  // FORGOT PASSWORD
+  // COMMON INPUT STYLE
 
-  const handleForgotPassword = async () => {
-    setForgotMessage("");
-
-    const response = await forgotPasswordApi(forgotNumber, newPassword);
-
-    if (response.status) {
-      setForgotMessage("Password updated successfully");
-    } else {
-      setForgotMessage(response.message);
-    }
+  const inputStyle = {
+    backgroundColor: colors.input,
+    borderColor: colors.border,
+    color: colors.text,
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-[#021616]">
-      <div className="w-[380px] rounded-2xl p-8 bg-[#052727] border border-[#124747]">
-        <h1 className="text-3xl font-bold text-center mb-2">
-          <span className="text-white">Pine</span>
+    <div
+      className="min-h-screen flex items-center justify-center
+      relative px-4 py-10 transition-colors duration-300"
+      style={{
+        backgroundColor: colors.background,
+        color: colors.text,
+      }}
+    >
+      {/* BACKGROUND DECORATION */}
 
-          <span className="text-[#1DA3A3]">Verse</span>
-        </h1>
+      <div
+        className="absolute top-0 left-0 w-72 h-72
+        rounded-full blur-[120px] pointer-events-none"
+        style={{
+          backgroundColor: "#1DA3A3",
+          opacity: 0.08,
+        }}
+      />
 
-        <p className="text-center text-gray-400 mb-8">Admin Panel Login</p>
+      <div
+        className="absolute bottom-0 right-0 w-80 h-80
+        rounded-full blur-[120px] pointer-events-none"
+        style={{
+          backgroundColor: "#1DA3A3",
+          opacity: 0.08,
+        }}
+      />
 
-        {error && (
-          <div className="mb-4 text-sm text-red-400 bg-red-400/10 p-3 rounded-lg">
-            {error}
-          </div>
-        )}
+      {/* THEME TOGGLE */}
 
-        <div className="mb-4">
-          <label className="text-sm text-gray-300">Mobile Number</label>
+      <button
+        type="button"
+        onClick={toggleTheme}
+        title={isDark ? "Light mode" : "Dark mode"}
+        aria-label="Toggle theme"
+        className="absolute top-6 right-6 w-11 h-11
+        flex items-center justify-center rounded-xl
+        border transition-all hover:scale-105"
+        style={{
+          backgroundColor: colors.card,
+          borderColor: colors.border,
+          color: colors.text,
+        }}
+      >
+        {isDark ? <Sun size={20} /> : <Moon size={20} />}
+      </button>
 
-          <div className="flex items-center bg-[#021616] mt-2 rounded-xl px-3 border border-[#164747]">
-            <Phone size={18} className="text-[#1DA3A3]" />
+      {/* LOGIN CONTAINER */}
 
-            <input
-              type="number"
-              value={number}
-              onChange={(e) => setNumber(e.target.value)}
-              placeholder="Enter mobile number"
-              className="w-full bg-transparent outline-none px-3 py-3 text-white"
+      <div className="w-full max-w-[420px] relative z-10">
+
+        <div
+          className="rounded-3xl border p-7 sm:p-9
+          shadow-xl transition-colors duration-300"
+          style={{
+            backgroundColor: colors.card,
+            borderColor: colors.border,
+          }}
+        >
+          {/* LOGO */}
+
+          <div className="flex justify-center mb-6">
+            <img
+              src={Logo}
+              alt="PineVerse"
+              className="w-44 h-auto object-contain"
             />
           </div>
-        </div>
 
-        <div className="mb-5">
-          <label className="text-sm text-gray-300">Password</label>
+          {/* HEADING */}
 
-          <div className="flex items-center bg-[#021616] mt-2 rounded-xl px-3 border border-[#164747]">
-            <Lock size={18} className="text-[#1DA3A3]" />
+          <div className="text-center mb-8">
+            <h1
+              className="text-2xl font-bold mb-2"
+              style={{ color: colors.text }}
+            >
+              Welcome Back
+            </h1>
 
-            <input
-              type={showPassword ? "text" : "password"}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Enter password"
-              className="w-full bg-transparent outline-none px-3 py-3 text-white"
-            />
+            <p
+              className="text-sm"
+              style={{ color: colors.secondary }}
+            >
+              Sign in to your PineVerse CRM account
+            </p>
+          </div>
 
-            <button onClick={() => setShowPassword(!showPassword)}>
-              {showPassword ? (
-                <EyeOff size={18} className="text-gray-400" />
+          {/* ERROR MESSAGE */}
+
+          {error && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 mb-5
+              p-3 rounded-xl bg-red-500/10
+              border border-red-500/20 text-red-500 text-sm"
+            >
+              <AlertCircle
+                size={18}
+                className="shrink-0 mt-0.5"
+              />
+
+              <span>{error}</span>
+            </div>
+          )}
+
+          <form onSubmit={handleLogin}>
+
+            {/* MOBILE NUMBER */}
+
+            <div className="mb-5">
+              <label
+                htmlFor="mobile"
+                className="block text-sm font-medium mb-2"
+                style={{ color: colors.text }}
+              >
+                Mobile Number
+              </label>
+
+              <div
+                className="flex items-center rounded-xl
+                border px-3 focus-within:border-[#1DA3A3]
+                transition-all"
+                style={inputStyle}
+              >
+                <Phone
+                  size={18}
+                  className="text-[#1DA3A3] shrink-0"
+                />
+
+                <input
+                  id="mobile"
+                  type="tel"
+                  inputMode="numeric"
+                  autoComplete="username"
+                  maxLength={10}
+                  value={number}
+                  onChange={(e) =>
+                    setNumber(
+                      e.target.value.replace(/\D/g, "").slice(0, 10)
+                    )
+                  }
+                  placeholder="Enter mobile number"
+                  className="w-full min-w-0 bg-transparent
+                  outline-none px-3 py-3.5 text-sm"
+                  style={{ color: colors.text }}
+                />
+              </div>
+            </div>
+
+            {/* PASSWORD */}
+
+            <div className="mb-3">
+              <label
+                htmlFor="password"
+                className="block text-sm font-medium mb-2"
+                style={{ color: colors.text }}
+              >
+                Password
+              </label>
+
+              <div
+                className="flex items-center rounded-xl
+                border px-3 focus-within:border-[#1DA3A3]
+                transition-all"
+                style={inputStyle}
+              >
+                <Lock
+                  size={18}
+                  className="text-[#1DA3A3] shrink-0"
+                />
+
+                <input
+                  id="password"
+                  type={showPassword ? "text" : "password"}
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Enter password"
+                  className="w-full min-w-0 bg-transparent
+                  outline-none px-3 py-3.5 text-sm"
+                  style={{ color: colors.text }}
+                />
+
+                <button
+                  type="button"
+                  onClick={() => setShowPassword(!showPassword)}
+                  aria-label={
+                    showPassword ? "Hide password" : "Show password"
+                  }
+                  style={{ color: colors.secondary }}
+                >
+                  {showPassword ? (
+                    <EyeOff size={18} />
+                  ) : (
+                    <Eye size={18} />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* FORGOT PASSWORD */}
+
+            <div className="flex justify-end mb-6">
+              <button
+                type="button"
+                onClick={() => setShowForgot(true)}
+                className="text-sm font-medium text-[#1DA3A3]
+                hover:underline"
+              >
+                Forgot Password?
+              </button>
+            </div>
+
+            {/* LOGIN BUTTON */}
+
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full flex items-center justify-center
+              gap-2 py-3.5 rounded-xl font-semibold
+              transition-all hover:brightness-110
+              active:scale-[0.98]
+              disabled:opacity-60 disabled:cursor-not-allowed"
+              style={{
+                backgroundColor: colors.primary,
+                color: colors.primaryText,
+              }}
+            >
+              {loading ? (
+                <>
+                  <Loader2 size={19} className="animate-spin" />
+                  Signing in...
+                </>
               ) : (
-                <Eye size={18} className="text-gray-400" />
+                <>
+                  Sign In
+                  <ArrowRight size={18} />
+                </>
               )}
             </button>
+
+          </form>
+
+          {/* SECURITY FOOTER */}
+
+          <div
+            className="mt-7 pt-5 border-t flex items-center
+            justify-center gap-2 text-xs"
+            style={{
+              borderColor: colors.border,
+              color: colors.secondary,
+            }}
+          >
+            <ShieldCheck size={16} className="text-[#1DA3A3]" />
+
+            Authorized personnel only
           </div>
         </div>
 
-        <button
-          onClick={handleLogin}
-          disabled={loading}
-          className="w-full py-3 rounded-xl bg-[#1DA3A3] text-[#021616] font-bold"
-        >
-          {loading ? "Logging in..." : "Login"}
-        </button>
+        {/* COPYRIGHT */}
 
-        <button
-          onClick={() => setShowForgot(true)}
-          className="w-full text-sm mt-5 text-[#1DA3A3]"
+        <p
+          className="text-center text-xs mt-6"
+          style={{ color: colors.secondary }}
         >
-          Forgot Password?
-        </button>
+          © {new Date().getFullYear()} PineVerse.
+          All rights reserved.
+        </p>
       </div>
 
+      {/* FORGOT PASSWORD MODAL */}
+
       {showForgot && (
-        <div className="fixed inset-0 bg-black/60 flex items-center justify-center">
-          <div className="w-[350px] bg-[#052727] rounded-2xl p-6 border border-[#164747]">
-            <h2 className="text-xl text-white font-bold mb-5">
-              Reset Password
-            </h2>
+        <div
+          className="fixed inset-0 z-50 bg-black/60
+          backdrop-blur-sm flex items-center
+          justify-center p-4"
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reset-title"
+            className="w-full max-w-[380px] rounded-2xl
+            border p-6 shadow-2xl"
+            style={{
+              backgroundColor: colors.card,
+              borderColor: colors.border,
+            }}
+          >
+            <div className="flex items-center justify-between mb-5">
+              <h2
+                id="reset-title"
+                className="text-xl font-bold"
+                style={{ color: colors.text }}
+              >
+                Reset Password
+              </h2>
 
-            <input
-              placeholder="Mobile Number"
-              value={forgotNumber}
-              onChange={(e) => setForgotNumber(e.target.value)}
-              className="w-full mb-3 p-3 rounded-xl bg-[#021616] text-white outline-none"
-            />
+              <button
+                type="button"
+                onClick={() => setShowForgot(false)}
+                aria-label="Close"
+                style={{ color: colors.secondary }}
+              >
+                <X size={21} />
+              </button>
+            </div>
 
-            <input
-              placeholder="New Password"
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              className="w-full mb-4 p-3 rounded-xl bg-[#021616] text-white outline-none"
-            />
-
-            {forgotMessage && (
-              <p className="text-sm text-green-400 mb-3">{forgotMessage}</p>
-            )}
-
-            <button
-              onClick={handleForgotPassword}
-              className="w-full bg-[#1DA3A3] py-3 rounded-xl font-bold"
+            <div
+              className="w-12 h-12 rounded-xl bg-[#1DA3A3]/10
+              flex items-center justify-center mb-4"
             >
-              Update Password
-            </button>
+              <Lock size={23} className="text-[#1DA3A3]" />
+            </div>
+
+            <p
+              className="text-sm leading-relaxed mb-6"
+              style={{ color: colors.secondary }}
+            >
+              Please contact your administrator to verify your
+              identity and reset your account password.
+            </p>
 
             <button
+              type="button"
               onClick={() => setShowForgot(false)}
-              className="w-full mt-3 text-gray-400"
+              className="w-full py-3 rounded-xl font-semibold"
+              style={{
+                backgroundColor: colors.primary,
+                color: colors.primaryText,
+              }}
             >
-              Cancel
+              Back to Login
             </button>
           </div>
         </div>
