@@ -1219,7 +1219,6 @@ import { BASE_URL as API_BASE_URL, BASE_URL2 } from "../api/config";
 //   );
 // }
 
-
 // tehme: dark;
 
 import { useEffect, useState, useCallback, useRef } from "react";
@@ -1247,8 +1246,7 @@ import { useTheme } from "../context/ThemeContext"; // adjust path as needed
 // ── helpers ────────────────────────────────────────────────────────────────────
 const ASSET_BASE_URL = "https://pineapplebyele.com/";
 const KYC_API = `${API_BASE_URL}kycstatus.php`;
-const ACCOUNT_STATUS_API =
-  `${API_BASE_URL}accountstatus.php`;
+const ACCOUNT_STATUS_API = `${API_BASE_URL}accountstatus.php`;
 
 async function updateKycField(userId, field, status) {
   const body = new URLSearchParams();
@@ -1441,34 +1439,86 @@ function ApproveRejectBtn({ currentStatus, onAction, loading, loadingStatus }) {
     const approved = status === 1;
     const selected = currentStatus === status;
     const background = approved ? colors.chipVerifiedBg : colors.chipRejectedBg;
-    const foreground = approved ? colors.chipVerifiedColor : colors.chipRejectedColor;
-    const border = approved ? colors.chipVerifiedBorder : colors.chipRejectedBorder;
+    const foreground = approved
+      ? colors.chipVerifiedColor
+      : colors.chipRejectedColor;
+    const border = approved
+      ? colors.chipVerifiedBorder
+      : colors.chipRejectedBorder;
     return {
-      display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 7,
-      minHeight: 36, minWidth: 106, padding: "7px 12px", borderRadius: 10,
-      cursor: loading || selected ? "default" : "pointer", fontSize: 12, fontWeight: 700,
-      fontFamily: "inherit", background: selected ? background : "transparent",
-      color: foreground, border: selected ? border : `1px solid ${colors.borderInput}`,
+      display: "inline-flex",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 7,
+      minHeight: 36,
+      minWidth: 106,
+      padding: "7px 12px",
+      borderRadius: 10,
+      cursor: loading || selected ? "default" : "pointer",
+      fontSize: 12,
+      fontWeight: 700,
+      fontFamily: "inherit",
+      background: selected ? background : "transparent",
+      color: foreground,
+      border: selected ? border : `1px solid ${colors.borderInput}`,
       opacity: loading && loadingStatus !== status ? 0.55 : 1,
-      transition: "background 160ms ease, border-color 160ms ease, transform 160ms ease",
+      transition:
+        "background 160ms ease, border-color 160ms ease, transform 160ms ease",
       whiteSpace: "nowrap",
     };
   };
   return (
-    <div role="group" aria-label="Review document" style={{ display: "flex", flexWrap: "wrap", gap: 7, alignItems: "center" }}>
-      <button type="button" aria-pressed={currentStatus === 1} disabled={loading || currentStatus === 1} onClick={() => onAction(1)} style={buttonStyle(1)}>
+    <div
+      role="group"
+      aria-label="Review document"
+      style={{
+        display: "flex",
+        flexWrap: "wrap",
+        gap: 7,
+        alignItems: "center",
+      }}
+    >
+      <button
+        type="button"
+        aria-pressed={currentStatus === 1}
+        disabled={loading || currentStatus === 1}
+        onClick={() => onAction(1)}
+        style={buttonStyle(1)}
+      >
         <CheckCircle2 size={15} />
-        {loading && loadingStatus === 1 ? "Saving…" : currentStatus === 1 ? "Approved" : "Approve"}
+        {loading && loadingStatus === 1
+          ? "Saving…"
+          : currentStatus === 1
+            ? "Approved"
+            : "Approve"}
       </button>
-      <button type="button" aria-pressed={currentStatus === 2} disabled={loading || currentStatus === 2} onClick={() => onAction(2)} style={buttonStyle(2)}>
+      <button
+        type="button"
+        aria-pressed={currentStatus === 2}
+        disabled={loading || currentStatus === 2}
+        onClick={() => onAction(2)}
+        style={buttonStyle(2)}
+      >
         <XCircle size={15} />
-        {loading && loadingStatus === 2 ? "Saving…" : currentStatus === 2 ? "Rejected" : "Reject"}
+        {loading && loadingStatus === 2
+          ? "Saving…"
+          : currentStatus === 2
+            ? "Rejected"
+            : "Reject"}
       </button>
     </div>
   );
 }
 // ── DocBadge ───────────────────────────────────────────────────────────────────
-function DocBadge({ label, url, fieldKey, statusVal, onAction, actionLoading, actionLoadingStatus }) {
+function DocBadge({
+  label,
+  url,
+  fieldKey,
+  statusVal,
+  onAction,
+  actionLoading,
+  actionLoadingStatus,
+}) {
   const { colors } = useTheme();
   const exists = !!url;
 
@@ -1519,14 +1569,43 @@ function DocBadge({ label, url, fieldKey, statusVal, onAction, actionLoading, ac
         {label}
       </span>
       {fieldKey && (
-        <span style={{
-          display: "inline-flex", alignItems: "center", gap: 5, padding: "5px 9px", borderRadius: 999,
-          color: statusVal === 1 ? colors.chipVerifiedColor : statusVal === 2 ? colors.chipRejectedColor : colors.chipPendingColor,
-          background: statusVal === 1 ? colors.chipVerifiedBg : statusVal === 2 ? colors.chipRejectedBg : colors.chipPendingBg,
-          border: statusVal === 1 ? colors.chipVerifiedBorder : statusVal === 2 ? colors.chipRejectedBorder : colors.chipPendingBorder,
-          fontSize: 11, fontWeight: 700, whiteSpace: "nowrap",
-        }}>
-          {statusVal === 1 ? "Approved" : statusVal === 2 ? "Rejected" : exists ? "Pending review" : "Not submitted"}
+        <span
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 5,
+            padding: "5px 9px",
+            borderRadius: 999,
+            color:
+              statusVal === 1
+                ? colors.chipVerifiedColor
+                : statusVal === 2
+                  ? colors.chipRejectedColor
+                  : colors.chipPendingColor,
+            background:
+              statusVal === 1
+                ? colors.chipVerifiedBg
+                : statusVal === 2
+                  ? colors.chipRejectedBg
+                  : colors.chipPendingBg,
+            border:
+              statusVal === 1
+                ? colors.chipVerifiedBorder
+                : statusVal === 2
+                  ? colors.chipRejectedBorder
+                  : colors.chipPendingBorder,
+            fontSize: 11,
+            fontWeight: 700,
+            whiteSpace: "nowrap",
+          }}
+        >
+          {statusVal === 1
+            ? "Approved"
+            : statusVal === 2
+              ? "Rejected"
+              : exists
+                ? "Pending review"
+                : "Not submitted"}
         </span>
       )}
       {exists ? (
@@ -1576,33 +1655,108 @@ function Toast({ msg, type, onClose }) {
   if (!msg) return null;
   const isError = type === "error";
   const ToastIcon = isError ? XCircle : CheckCircle2;
-  const foreground = isError ? colors.chipRejectedColor : colors.chipVerifiedColor;
-  const border = isError ? colors.chipRejectedBorder : colors.chipVerifiedBorder;
+  const foreground = isError
+    ? colors.chipRejectedColor
+    : colors.chipVerifiedColor;
+  const border = isError
+    ? colors.chipRejectedBorder
+    : colors.chipVerifiedBorder;
   const background = isError ? colors.chipRejectedBg : colors.chipVerifiedBg;
   return (
-    <div role={isError ? "alert" : "status"} aria-live={isError ? "assertive" : "polite"} style={{
-      position: "fixed", top: 20, right: 20, zIndex: 9999, display: "flex", alignItems: "flex-start", gap: 12,
-      width: "min(380px, calc(100vw - 40px))", boxSizing: "border-box", padding: "15px 14px", overflow: "hidden",
-      color: colors.textPrimary, background: colors.cardBg, border: `1px solid ${border}`, borderRadius: 16,
-      boxShadow: "0 18px 48px rgba(0,0,0,0.22)", backdropFilter: "blur(16px)",
-      animation: "vendorToastIn 220ms cubic-bezier(.2,.8,.2,1) both",
-    }}>
-      <span style={{ display: "grid", placeItems: "center", width: 34, height: 34, flexShrink: 0, color: foreground, background, borderRadius: 11 }}>
+    <div
+      role={isError ? "alert" : "status"}
+      aria-live={isError ? "assertive" : "polite"}
+      style={{
+        position: "fixed",
+        top: 20,
+        right: 20,
+        zIndex: 9999,
+        display: "flex",
+        alignItems: "flex-start",
+        gap: 12,
+        width: "min(380px, calc(100vw - 40px))",
+        boxSizing: "border-box",
+        padding: "15px 14px",
+        overflow: "hidden",
+        color: colors.textPrimary,
+        background: colors.cardBg,
+        border: `1px solid ${border}`,
+        borderRadius: 16,
+        boxShadow: "0 18px 48px rgba(0,0,0,0.22)",
+        backdropFilter: "blur(16px)",
+        animation: "vendorToastIn 220ms cubic-bezier(.2,.8,.2,1) both",
+      }}
+    >
+      <span
+        style={{
+          display: "grid",
+          placeItems: "center",
+          width: 34,
+          height: 34,
+          flexShrink: 0,
+          color: foreground,
+          background,
+          borderRadius: 11,
+        }}
+      >
         <ToastIcon size={19} />
       </span>
       <div style={{ flex: 1, minWidth: 0, paddingTop: 1 }}>
-        <p style={{ margin: "0 0 3px", color: foreground, fontSize: 13, fontWeight: 750 }}>
+        <p
+          style={{
+            margin: "0 0 3px",
+            color: foreground,
+            fontSize: 13,
+            fontWeight: 750,
+          }}
+        >
           {isError ? "Couldn’t complete action" : "Changes saved"}
         </p>
-        <p style={{ margin: 0, color: colors.textSecondary, fontSize: 12, lineHeight: 1.5, overflowWrap: "anywhere" }}>{msg}</p>
+        <p
+          style={{
+            margin: 0,
+            color: colors.textSecondary,
+            fontSize: 12,
+            lineHeight: 1.5,
+            overflowWrap: "anywhere",
+          }}
+        >
+          {msg}
+        </p>
       </div>
-      <button type="button" aria-label="Dismiss notification" onClick={onClose} style={{
-        display: "grid", placeItems: "center", width: 28, height: 28, flexShrink: 0, padding: 0,
-        color: colors.textMuted, background: "transparent", border: 0, borderRadius: 8, cursor: "pointer",
-      }}>
+      <button
+        type="button"
+        aria-label="Dismiss notification"
+        onClick={onClose}
+        style={{
+          display: "grid",
+          placeItems: "center",
+          width: 28,
+          height: 28,
+          flexShrink: 0,
+          padding: 0,
+          color: colors.textMuted,
+          background: "transparent",
+          border: 0,
+          borderRadius: 8,
+          cursor: "pointer",
+        }}
+      >
         <X size={16} />
       </button>
-      <div aria-hidden="true" style={{ position: "absolute", left: 0, right: 0, bottom: 0, height: 3, background: foreground, transformOrigin: "left", animation: "vendorToastProgress 3.6s linear forwards" }} />
+      <div
+        aria-hidden="true"
+        style={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          bottom: 0,
+          height: 3,
+          background: foreground,
+          transformOrigin: "left",
+          animation: "vendorToastProgress 3.6s linear forwards",
+        }}
+      />
       <style>{`@keyframes vendorToastIn { from { opacity: 0; transform: translateY(-8px) scale(.98); } to { opacity: 1; transform: translateY(0) scale(1); } } @keyframes vendorToastProgress { to { transform: scaleX(0); } }`}</style>
     </div>
   );
@@ -1658,7 +1812,10 @@ export default function VendorDetailPage() {
     async (fieldKey, newStatus) => {
       const action = newStatus === 1 ? "approve" : "reject";
       const documentName = fieldKey.replace("_status", "").replace(/_/g, " ");
-      if (!window.confirm(`Are you sure you want to ${action} ${documentName}?`)) return;
+      if (
+        !window.confirm(`Are you sure you want to ${action} ${documentName}?`)
+      )
+        return;
       setBusyField(fieldKey);
       setBusyStatus(newStatus);
       try {
@@ -1688,7 +1845,8 @@ export default function VendorDetailPage() {
   const handleKycAction = useCallback(
     async (newStatus) => {
       const action = newStatus === 1 ? "approve" : "reject";
-      if (!window.confirm(`Are you sure you want to ${action} overall KYC?`)) return;
+      if (!window.confirm(`Are you sure you want to ${action} overall KYC?`))
+        return;
       setBusyField("kycstatus");
       setBusyStatus(newStatus);
       try {
@@ -1874,7 +2032,14 @@ export default function VendorDetailPage() {
         padding: "28px 32px",
       }}
     >
-      <Toast msg={toast?.msg} type={toast?.type} onClose={() => { clearTimeout(toastTimerRef.current); setToast(null); }} />
+      <Toast
+        msg={toast?.msg}
+        type={toast?.type}
+        onClose={() => {
+          clearTimeout(toastTimerRef.current);
+          setToast(null);
+        }}
+      />
 
       {/* Back Button */}
       <button
@@ -1991,7 +2156,11 @@ export default function VendorDetailPage() {
               <Chip type="customer" />
               <Chip
                 type={
-                  kycVerified ? "verified" : kycRejected ? "rejected" : "pending"
+                  kycVerified
+                    ? "verified"
+                    : kycRejected
+                      ? "rejected"
+                      : "pending"
                 }
               />
               <Chip
@@ -2170,18 +2339,34 @@ export default function VendorDetailPage() {
           <Section title="Personal Info">
             <InfoRow icon={Mail} label="Email" value={p.email} />
             <InfoRow icon={Phone} label="Phone" value={p.phone_number} />
-            <InfoRow icon={Calendar} label="Date of Birth" value={p.dateofbirth} />
+            <InfoRow
+              icon={Calendar}
+              label="Date of Birth"
+              value={p.dateofbirth}
+            />
             <InfoRow icon={User} label="Username" value={p.username} />
             <InfoRow icon={Hash} label="User ID" value={p.user_id} />
           </Section>
 
           <Section title="Business Info">
-            <InfoRow icon={Building2} label="Business Name" value={p.businessname} />
-            <InfoRow icon={MapPin} label="Business Address" value={p.bussinessaddress} />
+            <InfoRow
+              icon={Building2}
+              label="Business Name"
+              value={p.businessname}
+            />
+            <InfoRow
+              icon={MapPin}
+              label="Business Address"
+              value={p.bussinessaddress}
+            />
             <InfoRow icon={MapPin} label="City" value={p.city} />
             <InfoRow icon={MapPin} label="State" value={p.state} />
             <InfoRow icon={Hash} label="Pincode" value={p.pincode} />
-            <InfoRow icon={Hash} label="Flat / Building" value={p.flat_buildingno} />
+            <InfoRow
+              icon={Hash}
+              label="Flat / Building"
+              value={p.flat_buildingno}
+            />
           </Section>
         </div>
 
@@ -2205,18 +2390,80 @@ export default function VendorDetailPage() {
                   statusVal={d.statusVal}
                   onAction={handleDocAction}
                   actionLoading={busyField === d.fieldKey}
-                  actionLoadingStatus={busyField === d.fieldKey ? busyStatus : null}
+                  actionLoadingStatus={
+                    busyField === d.fieldKey ? busyStatus : null
+                  }
                 />
               ))}
             </div>
-
           </Section>
 
-          <Section title="Identity Numbers">
-            <InfoRow icon={Hash} label="PAN Number" value={p.pan_number} />
-            <InfoRow icon={Hash} label="GST Number" value={p.gst_number} />
-            <InfoRow icon={Hash} label="Aadhar Number" value={p.aadhar_number} />
-          </Section>
+          {/* Identity & Business Registration Details */}
+          {(p.pan_number ||
+            p.gst_number ||
+            p.aadhar_number ||
+            p.gst_information ||
+            p.business_type ||
+            p.partnership_registration_date ||
+            p.partnership_registration_number ||
+            p.director_name ||
+            p.uin_number ||
+            p.huf_name ||
+            p.udyam_number ||
+            (p.msme_register !== null &&
+              p.msme_register !== undefined &&
+              p.msme_register !== "")) && (
+            <Section title="Identity & Business Registration">
+              <InfoRow icon={Hash} label="PAN Number" value={p.pan_number} />
+              <InfoRow icon={Hash} label="GST Number" value={p.gst_number} />
+              <InfoRow
+                icon={FileText}
+                label="GST Information"
+                value={p.gst_information}
+              />
+              <InfoRow
+                icon={Building2}
+                label="Business Type"
+                value={p.business_type}
+              />
+              <InfoRow
+                icon={Calendar}
+                label="Partnership Registration Date"
+                value={p.partnership_registration_date}
+              />
+              <InfoRow
+                icon={Hash}
+                label="Partnership Registration Number"
+                value={p.partnership_registration_number}
+              />
+              <InfoRow
+                icon={User}
+                label="Director Name"
+                value={p.director_name}
+              />
+              <InfoRow icon={Hash} label="UIN Number" value={p.uin_number} />
+              <InfoRow icon={User} label="HUF Name" value={p.huf_name} />
+              {p.msme_register !== null &&
+                p.msme_register !== undefined &&
+                p.msme_register !== "" && (
+                  <InfoRow
+                    icon={Check}
+                    label="MSME Registered"
+                    value={Number(p.msme_register) === 1 ? "Yes" : "No"}
+                  />
+                )}
+              <InfoRow
+                icon={Hash}
+                label="Udyam Number"
+                value={p.udyam_number}
+              />
+              <InfoRow
+                icon={Hash}
+                label="Aadhaar Number"
+                value={p.aadhar_number}
+              />
+            </Section>
+          )}
 
           <Section title="Account Info">
             <InfoRow
