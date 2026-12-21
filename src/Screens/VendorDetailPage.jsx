@@ -1240,13 +1240,44 @@ import {
   CheckCircle2,
   XCircle,
   X,
+  Upload,
 } from "lucide-react";
 import { useTheme } from "../context/ThemeContext"; // adjust path as needed
+import { useAuth } from "../context/AuthContext";
 
 // ── helpers ────────────────────────────────────────────────────────────────────
 const ASSET_BASE_URL = "https://pineapplebyele.com/";
 const KYC_API = `${API_BASE_URL}kycstatus.php`;
 const ACCOUNT_STATUS_API = `${API_BASE_URL}accountstatus.php`;
+const DOCUMENT_UPDATE_API = `${API_BASE_URL}update_vendor_documents.php`;
+
+// Only the four KYC document fields supported by the new upload API.
+const DOCUMENT_UPLOAD_FIELDS = {
+  kycidproof_status: { field: "kycidproof", folder: "kyc_docs", imageOnly: false },
+  businesslicense_status: { field: "businesslicense", folder: "business_licenses", imageOnly: false },
+  insurancedetails_status: { field: "insurancedetails", folder: "insurance_docs", imageOnly: false },
+  shoppic_status: { field: "shoppic", folder: "shop_imgs", imageOnly: true },
+};
+
+const MAX_DOCUMENT_SIZE = 5 * 1024 * 1024;
+
+function getDocumentToken(auth) {
+  // Same opaque CRM session token format as PineverseVendor.jsx.
+  const isToken = (value) => typeof value === "string" && /^[a-f0-9]{64}$/i.test(value);
+  const direct = [auth?.token, auth?.user?.token, auth?.user?.jwt_token].find(isToken);
+  if (direct) return direct;
+
+  try {
+    return [
+      localStorage.getItem("token"),
+      localStorage.getItem("jwt_token"),
+      sessionStorage.getItem("token"),
+      sessionStorage.getItem("jwt_token"),
+    ].find(isToken) || "";
+  } catch {
+    return "";
+  }
+}
 
 async function updateKycField(userId, field, status) {
   const body = new URLSearchParams();
@@ -1518,9 +1549,15 @@ function DocBadge({
   onAction,
   actionLoading,
   actionLoadingStatus,
+  onUpload,
+  onView,
+  uploading,
+  uploadDisabled,
 }) {
   const { colors } = useTheme();
   const exists = !!url;
+  const fileInputRef = useRef(null);
+  const documentRule = DOCUMENT_UPLOAD_FIELDS[fieldKey];
 
   const statusBg =
     statusVal === 1
@@ -1613,6 +1650,10 @@ function DocBadge({
           href={ASSET_BASE_URL + url}
           target="_blank"
           rel="noreferrer"
+          onClick={documentRule && onView ? (event) => {
+            event.preventDefault();
+            onView(fieldKey, url);
+          } : undefined}
           style={{
             fontSize: 10,
             fontFamily: "monospace",
@@ -1636,6 +1677,50 @@ function DocBadge({
         >
           Not uploaded
         </span>
+      )}
+      {documentRule && onUpload && (
+        <>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept={documentRule.imageOnly ? "image/jpeg,image/png,.jpg,.jpeg,.png" : "image/jpeg,image/png,application/pdf,.jpg,.jpeg,.png,.pdf"}
+            style={{ display: "none" }}
+            disabled={uploadDisabled}
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              // Allow the same file to be picked again after a failed upload.
+              event.target.value = "";
+              if (file) onUpload(fieldKey, file);
+            }}
+          />
+          <button
+            type="button"
+            aria-label={`${exists ? "Update" : "Upload"} ${label}`}
+            title={`${exists ? "Update" : "Upload"} ${label}`}
+            onClick={() => fileInputRef.current?.click()}
+            disabled={uploadDisabled}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 6,
+              padding: "7px 10px",
+              borderRadius: 10,
+              background: colors.accentIconBg,
+              color: colors.accentPrimary,
+              border: `1px solid ${colors.borderInput}`,
+              fontSize: 11,
+              fontWeight: 700,
+              fontFamily: "inherit",
+              whiteSpace: "nowrap",
+              cursor: uploadDisabled ? "not-allowed" : "pointer",
+              opacity: uploadDisabled && !uploading ? 0.5 : 1,
+            }}
+          >
+            <Upload size={14} />
+            {uploading ? "Uploading…" : exists ? "Update Document" : "Upload Document"}
+          </button>
+        </>
       )}
       {exists && fieldKey && (
         <ApproveRejectBtn
@@ -1766,6 +1851,7 @@ export default function VendorDetailPage() {
   const { userId } = useParams();
   const navigate = useNavigate();
   const { colors } = useTheme();
+  const auth = useAuth();
 
   const [customer, setCustomer] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -1776,6 +1862,10 @@ export default function VendorDetailPage() {
   const [busyStatus, setBusyStatus] = useState(null);
   const toastTimerRef = useRef(null);
   const [accountStatus, setAccountStatus] = useState(0);
+  const [uploadingField, setUploadingField] = useState(null);
+  const uploadLockRef = useRef(false);
+  const activeUserIdRef = useRef(userId);
+  activeUserIdRef.current = userId;
 
   const showToast = useCallback((msg, type = "success") => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -1899,6 +1989,167 @@ export default function VendorDetailPage() {
       setBusyField(null);
     }
   }, [accountStatus, customer, showToast]);
+
+  // New: replace or upload one KYC document without changing other profile data.
+  const handleDocumentUpload = async (fieldKey, file) => {
+    const rule = DOCUMENT_UPLOAD_FIELDS[fieldKey];
+    const targetId = customer?.partner?.user_id;
+
+    if (!rule || !file || !targetId || uploadLockRef.current || busyField !== null) {
+      return;
+    }
+
+    if (file.size < 1 || file.size > MAX_DOCUMENT_SIZE) {
+      showToast("Select a non-empty document no larger than 5 MB.", "error");
+      return;
+    }
+
+    const allowedExtensions = rule.imageOnly ? /\.(jpe?g|png)$/i : /\.(jpe?g|png|pdf)$/i;
+    if (!allowedExtensions.test(file.name)) {
+      showToast(rule.imageOnly ? "Only JPG and PNG images are allowed." : "Only JPG, PNG and PDF files are allowed.", "error");
+      return;
+    }
+
+    const token = getDocumentToken(auth);
+    if (!token) {
+      showToast("Please sign in again before uploading documents.", "error");
+      return;
+    }
+
+    if (!window.confirm(
+      `Upload this ${rule.field.replace(/_/g, " ")}? Its verification status will return to pending.`,
+    )) {
+      return;
+    }
+
+    uploadLockRef.current = true;
+    setUploadingField(fieldKey);
+
+    try {
+      const body = new FormData();
+      body.append("user_id", targetId);
+      body.append(rule.field, file);
+
+      const response = await fetch(DOCUMENT_UPDATE_API, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        body,
+      });
+
+      const result = await response.json();
+
+      if (!response.ok || !(result.success === true || result.status === "success")) {
+        throw new Error(result.message || "Document upload failed.");
+      }
+
+      const path = result.uploaded_files?.[rule.field] ?? result.data?.[rule.field];
+      if (typeof path !== "string" || !path.trim()) {
+        throw new Error("Document response is incomplete. Refresh the vendor profile.");
+      }
+
+      // Do not apply a response to a different vendor if navigation changed.
+      if (activeUserIdRef.current !== targetId) return;
+
+      const updatedStatus = Number(result.data?.[fieldKey] ?? 0);
+      const updatedKycStatus = Number(result.data?.kycstatus ?? 0);
+
+      setCustomer((previous) => {
+        if (previous?.partner?.user_id !== targetId) return previous;
+        return {
+          ...previous,
+          partner: {
+            ...previous.partner,
+            [rule.field]: path,
+            [fieldKey]: updatedStatus,
+            kycstatus: updatedKycStatus,
+          },
+        };
+      });
+      setDocStatus((previous) => ({ ...previous, [fieldKey]: updatedStatus }));
+      setKycStatus(updatedKycStatus);
+      showToast("Document uploaded successfully. Verification pending.");
+    } catch (error) {
+      if (activeUserIdRef.current === targetId) {
+        showToast(error?.message || "Network error uploading document.", "error");
+      }
+    } finally {
+      uploadLockRef.current = false;
+      setUploadingField(null);
+    }
+  };
+
+  // New private documents must be loaded with the authenticated API.
+  // If a file is still in a legacy upload folder, retain the old View link
+  // as a fallback only after the authenticated API returns 404.
+  const handleDocumentView = async (fieldKey, legacyPath) => {
+    const rule = DOCUMENT_UPLOAD_FIELDS[fieldKey];
+    const targetId = customer?.partner?.user_id;
+    if (!rule || !targetId) return;
+
+    const token = getDocumentToken(auth);
+    if (!token) {
+      showToast("Please sign in again to view documents.", "error");
+      return;
+    }
+
+    const popup = window.open("about:blank", "_blank");
+    if (!popup) {
+      showToast("Please allow pop-ups to view documents.", "error");
+      return;
+    }
+    popup.opener = null;
+
+    try {
+      const query = new URLSearchParams({ user_id: targetId, document: rule.field });
+      const response = await fetch(`${DOCUMENT_UPDATE_API}?${query}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: "no-store",
+      });
+
+      if (response.status === 404) {
+        // Preserve legacy View behavior for an existing safe relative path;
+        // never fall back after an authorization failure.
+        const prefix = `uploads/${rule.folder}/`;
+        const name = typeof legacyPath === "string" && legacyPath.startsWith(prefix)
+          ? legacyPath.slice(prefix.length)
+          : "";
+        if (/^[a-zA-Z0-9][a-zA-Z0-9._-]*\.(jpe?g|png|pdf|docx?)$/i.test(name)) {
+          if (!popup.closed) popup.location.replace(ASSET_BASE_URL + legacyPath);
+          return;
+        }
+      }
+
+      if (!response.ok) {
+        throw new Error("Unable to view document. Please check your login and access.");
+      }
+
+      const blob = await response.blob();
+      if (!["image/jpeg", "image/png", "application/pdf"].includes(blob.type)) {
+        throw new Error("Invalid document returned from server.");
+      }
+
+      const objectUrl = URL.createObjectURL(blob);
+
+      if (blob.type === "application/pdf") {
+        // Keep the backend's attachment-only PDF behavior.
+        if (!popup.closed) popup.close();
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = `${rule.field}.pdf`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } else if (!popup.closed) {
+        popup.location.replace(objectUrl);
+      }
+
+      // Release the temporary file URL after the browser has loaded it.
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+    } catch (error) {
+      if (!popup.closed) popup.close();
+      showToast(error?.message || "Unable to view document.", "error");
+    }
+  };
 
   // ── Loading State ──
   if (loading) {
@@ -2389,10 +2640,14 @@ export default function VendorDetailPage() {
                   fieldKey={d.fieldKey}
                   statusVal={d.statusVal}
                   onAction={handleDocAction}
-                  actionLoading={busyField === d.fieldKey}
+                  actionLoading={busyField === d.fieldKey || uploadingField !== null}
                   actionLoadingStatus={
                     busyField === d.fieldKey ? busyStatus : null
                   }
+                  onUpload={handleDocumentUpload}
+                  onView={handleDocumentView}
+                  uploading={uploadingField === d.fieldKey}
+                  uploadDisabled={uploadingField !== null || busyField !== null}
                 />
               ))}
             </div>

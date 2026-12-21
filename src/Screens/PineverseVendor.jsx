@@ -22,11 +22,62 @@ import { useAuth } from "../context/AuthContext";
 
 const API_URL = "https://pineapplebyele.com/pineverse-api/pineverse_vendor.php";
 
+// Dropdown choices come entirely from the API. These helpers only format
+// database values for display and keep the existing dashboard categories.
+const acceptedStatuses = ["accept", "on board"];
+const rejectedStatuses = ["reject", "reject / lost", "reject for criminal appearance"];
+
+const formatOptionLabel = (value) => {
+  if (!value) return "";
+  if (value.toLowerCase() === "accept") return "Accepted";
+  if (value.toLowerCase() === "reject") return "Rejected";
+  // Retain the legacy database value, but describe verified findings.
+  if (value.toLowerCase() === "reject for criminal appearance") {
+    return "Reject - Verified Criminal Background";
+  }
+  return value.replace(/(^|\s)\p{L}/gu, (letter) => letter.toUpperCase());
+};
+
+const getReasonLabel = (reason) =>
+  reason === null || reason === undefined ? "—" : formatOptionLabel(reason) || "(Empty value)";
+
+const isOptionList = (values) =>
+  Array.isArray(values) &&
+  values.length > 0 &&
+  values.every((value) => typeof value === "string");
+
+// These are business-rule identifiers, not a static dropdown list.
+// Actual dropdown options always come from MySQL via the API.
+const isRejectionReason = (value) =>
+  ["reject / lost", "reject for criminal appearance"].includes(
+    String(value ?? "").trim().toLowerCase(),
+  );
+
+const getReasonOptionsForStatus = (status, options) => {
+  const isRejected = String(status ?? "").trim().toLowerCase() === "reject";
+  return options.filter((value) =>
+    isRejected ? isRejectionReason(value) : !isRejectionReason(value),
+  );
+};
+
+const updateStatusAndReason = (previous, status, options) => {
+  const allowedReasons = getReasonOptionsForStatus(status, options);
+  return {
+    ...previous,
+    status,
+    reason:
+      previous.reason !== null && allowedReasons.includes(previous.reason)
+        ? previous.reason
+        : null,
+  };
+};
+
 const initialForm = {
   name: "",
   number: "",
   city: "",
-  status: "",
+  status: null,
+  reason: null,
   remark: "",
 };
 
@@ -59,6 +110,9 @@ export default function PineverseVendor() {
   );
 
   const [vendors, setVendors] = useState([]);
+  const [statusOptions, setStatusOptions] = useState([]);
+  const [reasonOptions, setReasonOptions] = useState([]);
+  const [optionsReady, setOptionsReady] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -75,6 +129,15 @@ export default function PineverseVendor() {
   const [selectedFile, setSelectedFile] = useState(null);
   const [form, setForm] = useState(initialForm);
 
+  const filteredReasonOptions = getReasonOptionsForStatus(
+    form.status,
+    reasonOptions,
+  );
+  const existingReasonInvalid =
+    optionsReady &&
+    form.reason !== null &&
+    !filteredReasonOptions.includes(form.reason);
+
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [uploadPopup, setUploadPopup] = useState(null);
@@ -90,6 +153,8 @@ export default function PineverseVendor() {
 
   const fetchVendors = async () => {
     setLoading(true);
+    setOptionsReady(false);
+    setError("");
 
     try {
       const response = await fetch(API_URL, { headers: apiHeaders() });
@@ -103,8 +168,28 @@ export default function PineverseVendor() {
         throw new Error("Invalid vendor data received from API");
       }
       setVendors(result.data);
+
+      const status = result.options?.status;
+      const reason = result.options?.reason;
+      if (!isOptionList(status) || !isOptionList(reason)) {
+        throw new Error(
+          "Unable to load status and reason options. Update the PHP API or refresh the list.",
+        );
+      }
+
+      setStatusOptions([...new Set(status)]);
+      setReasonOptions([...new Set(reason)]);
+      setStatusFilter((previous) =>
+        previous === "all" ||
+        previous === "pending" ||
+        status.some((value) => `enum:${value}` === previous)
+          ? previous
+          : "all",
+      );
+      setOptionsReady(true);
     } catch (err) {
       setError(err.message);
+      setOptionsReady(false);
     } finally {
       setLoading(false);
     }
@@ -147,7 +232,8 @@ export default function PineverseVendor() {
       name: vendor.name ?? "",
       number: String(vendor.number ?? ""),
       city: vendor.city ?? "",
-      status: vendor.status ?? "",
+      status: vendor.status ?? null,
+      reason: vendor.reason ?? null,
       remark: vendor.remark ?? "",
     });
     setShowAddModal(true);
@@ -172,6 +258,17 @@ export default function PineverseVendor() {
     }
 
     if (saving) return;
+    if (!optionsReady) {
+      setError("Status and reason options are unavailable. Please refresh and try again.");
+      return;
+    }
+    if (
+      (form.status !== null && !statusOptions.includes(form.status)) ||
+      (form.reason !== null && !filteredReasonOptions.includes(form.reason))
+    ) {
+      setError("Please choose a reason allowed for the selected status, or clear the reason.");
+      return;
+    }
     const isEditing = editingId !== null;
     if (!canEdit || !token || !user?.id) {
       setError("Please sign in again with an Admin or Manager account.");
@@ -187,7 +284,8 @@ export default function PineverseVendor() {
           headers: apiHeaders(true),
           body: JSON.stringify({
             ...form,
-            status: form.status || null,
+            status: form.status,
+            reason: form.reason,
             ...(isEditing ? { id: editingId, edited_by: user.id } : {}),
           }),
         },
@@ -418,6 +516,9 @@ export default function PineverseVendor() {
       vendor.name,
       vendor.number,
       vendor.city,
+      vendor.status,
+      vendor.reason,
+      getReasonLabel(vendor.reason),
       vendor.remark,
       vendor.edited_by_name,
       vendor.edited_by,
@@ -427,10 +528,16 @@ export default function PineverseVendor() {
         .includes(query),
     );
 
-    const currentStatus = vendor.status || "pending";
+    const currentStatus = vendor.status === null || vendor.status === undefined
+      ? null
+      : `enum:${vendor.status}`;
 
     const matchesStatus =
-      statusFilter === "all" || currentStatus === statusFilter;
+      statusFilter === "all" ||
+      (statusFilter === "pending"
+        ? !acceptedStatuses.includes(vendor.status) &&
+          !rejectedStatuses.includes(vendor.status)
+        : currentStatus === statusFilter);
 
     const createdDate = String(vendor.created_at || "").slice(0, 10);
     const matchesDate =
@@ -470,45 +577,40 @@ export default function PineverseVendor() {
     },
     {
       title: "Accepted",
-      value: vendors.filter((v) => v.status === "accept").length,
+      value: vendors.filter((v) => acceptedStatuses.includes(v.status)).length,
       icon: UserCheck,
       color: "#16a34a",
     },
     {
       title: "Rejected",
-      value: vendors.filter((v) => v.status === "reject").length,
+      value: vendors.filter((v) => rejectedStatuses.includes(v.status)).length,
       icon: UserX,
       color: "#dc2626",
     },
     {
-      title: "Pending",
-      value: vendors.filter((v) => !v.status).length,
+      title: "Pending / In Progress",
+      value: vendors.filter(
+        (v) =>
+          !acceptedStatuses.includes(v.status) &&
+          !rejectedStatuses.includes(v.status),
+      ).length,
       icon: Clock,
       color: "#d97706",
     },
   ];
 
   const getStatus = (status) => {
-    if (status === "accept") {
-      return {
-        label: "Accepted",
-        color: "#16a34a",
-        background: "#16a34a15",
-      };
-    }
-
-    if (status === "reject") {
-      return {
-        label: "Rejected",
-        color: "#dc2626",
-        background: "#dc262615",
-      };
-    }
-
+    const color = acceptedStatuses.includes(status)
+      ? "#16a34a"
+      : rejectedStatuses.includes(status)
+        ? "#dc2626"
+        : status
+          ? "#2563eb"
+          : "#d97706";
     return {
-      label: "Pending",
-      color: "#d97706",
-      background: "#d9770615",
+      label: status === null || status === undefined ? "Pending" : formatOptionLabel(status) || "(Empty value)",
+      color,
+      background: `${color}15`,
     };
   };
 
@@ -593,6 +695,7 @@ export default function PineverseVendor() {
           </button>
 
           <button
+            disabled={!optionsReady || !canEdit}
             onClick={() => {
               setError("");
               setEditingId(null);
@@ -677,7 +780,7 @@ export default function PineverseVendor() {
 
             <input
               type="text"
-              placeholder="Search name, number, city..."
+              placeholder="Search vendor, city, status, reason..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               style={inputStyle}
@@ -735,9 +838,12 @@ export default function PineverseVendor() {
               className="border rounded-lg px-3 py-2.5 text-sm outline-none"
             >
               <option value="all">All Status</option>
-              <option value="accept">Accepted</option>
-              <option value="reject">Rejected</option>
-              <option value="pending">Pending</option>
+              <option value="pending">Pending / In Progress</option>
+              {statusOptions.map((value) => (
+                <option key={value} value={`enum:${value}`}>
+                  {formatOptionLabel(value) || "(Empty value)"}
+                </option>
+              ))}
             </select>
 
             <button
@@ -768,6 +874,7 @@ export default function PineverseVendor() {
                   "Mobile Number",
                   "City",
                   "Status",
+                  "Reason",
                   "Remark",
                   "Created At",
                   "Updated At",
@@ -861,6 +968,9 @@ export default function PineverseVendor() {
                         </span>
                       </td>
 
+                      <td className="px-5 py-4 max-w-[220px] whitespace-normal">
+                        {getReasonLabel(vendor.reason)}
+                      </td>
                       <td className="px-5 py-4 max-w-[240px] whitespace-normal">
                         {vendor.remark || "—"}
                       </td>
@@ -887,6 +997,7 @@ export default function PineverseVendor() {
                         {canEdit && (
                           <button
                             type="button"
+                            disabled={!optionsReady}
                             onClick={() => openEdit(vendor)}
                             style={primaryButtonStyle}
                             className="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium hover:opacity-80"
@@ -1044,18 +1155,80 @@ export default function PineverseVendor() {
                 <select
                   style={inputStyle}
                   className={inputClass}
-                  value={form.status}
-                  onChange={(e) =>
-                    setForm({
-                      ...form,
-                      status: e.target.value,
-                    })
-                  }
+                  disabled={!optionsReady || saving}
+                  value={form.status === null ? "" : `enum:${form.status}`}
+                  onChange={(e) => {
+                    const nextStatus =
+                      e.target.value === "" ? null : e.target.value.slice(5);
+
+                    setForm((previous) =>
+                      updateStatusAndReason(previous, nextStatus, reasonOptions),
+                    );
+                  }}
                 >
                   <option value="">Pending</option>
-                  <option value="accept">Accept</option>
-                  <option value="reject">Reject</option>
+                  {statusOptions.map((value) => (
+                    <option key={value} value={`enum:${value}`}>
+                      {formatOptionLabel(value) || "(Empty value)"}
+                    </option>
+                  ))}
                 </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="vendor-reason"
+                  className="text-sm font-medium block mb-2"
+                >
+                  Reason
+                </label>
+                <select
+                  id="vendor-reason"
+                  style={inputStyle}
+                  className={`${inputClass} cursor-pointer`}
+                  disabled={!optionsReady || saving}
+                  value={
+                    form.reason === null || existingReasonInvalid
+                      ? ""
+                      : `enum:${form.reason}`
+                  }
+                  onChange={(e) =>
+                    setForm((previous) => ({
+                      ...previous,
+                      reason: e.target.value === "" ? null : e.target.value.slice(5),
+                    }))
+                  }
+                >
+                  <option value="">Select reason</option>
+                  {filteredReasonOptions.map((value) => (
+                    <option key={value} value={`enum:${value}`}>
+                      {formatOptionLabel(value) || "(Empty value)"}
+                    </option>
+                  ))}
+                </select>
+                {existingReasonInvalid && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-amber-600">
+                    <span>
+                      Existing reason ({getReasonLabel(form.reason)}) is not allowed
+                      for this status. Choose a new reason or clear it.
+                    </span>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      className="underline cursor-pointer"
+                      onClick={() =>
+                        setForm((previous) => ({ ...previous, reason: null }))
+                      }
+                    >
+                      Clear reason
+                    </button>
+                  </div>
+                )}
+                {optionsReady && filteredReasonOptions.length === 0 && (
+                  <p className="mt-2 text-xs" style={{ color: colors.textMuted }}>
+                    No reason options are configured for this status.
+                  </p>
+                )}
               </div>
 
               <div>
@@ -1089,7 +1262,7 @@ export default function PineverseVendor() {
 
                 <button
                   type="submit"
-                  disabled={saving}
+                  disabled={saving || !optionsReady}
                   style={primaryButtonStyle}
                   className="flex-1 flex justify-center items-center gap-2 hover:opacity-80 py-3 rounded-lg text-sm font-medium disabled:opacity-50"
                 >
