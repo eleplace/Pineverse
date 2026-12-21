@@ -22,10 +22,37 @@ import { useAuth } from "../context/AuthContext";
 
 const API_URL = "https://pineapplebyele.com/pineverse-api/pineverse_vendor.php";
 
+// The server remains the source of truth for the opaque login token.
+// Check the protected, lightweight options endpoint while this screen is open.
+const SESSION_CHECK_INTERVAL_MS = 30_000;
+
+const isExpiredSession = (response, result) => {
+  if (response.status === 401) return true;
+  if (result?.success !== false) return false;
+
+  const code = String(result.code ?? "").toUpperCase();
+  const message = String(result.message ?? "").trim();
+  return (
+    [
+      "SESSION_EXPIRED",
+      "SESSION_TIMEOUT",
+      "INVALID_SESSION",
+      "TOKEN_EXPIRED",
+    ].includes(code) ||
+    /^(?:Session (?:is invalid or inactive|has expired|expired|timed out|timeout)|Login token (?:required|expired)|Please sign in again\. Login token required)/i.test(
+      message,
+    )
+  );
+};
+
 // Dropdown choices come entirely from the API. These helpers only format
 // database values for display and keep the existing dashboard categories.
 const acceptedStatuses = ["accept", "on board"];
-const rejectedStatuses = ["reject", "reject / lost", "reject for criminal appearance"];
+const rejectedStatuses = [
+  "reject",
+  "reject / lost",
+  "reject for criminal appearance",
+];
 
 const formatOptionLabel = (value) => {
   if (!value) return "";
@@ -39,7 +66,9 @@ const formatOptionLabel = (value) => {
 };
 
 const getReasonLabel = (reason) =>
-  reason === null || reason === undefined ? "—" : formatOptionLabel(reason) || "(Empty value)";
+  reason === null || reason === undefined
+    ? "—"
+    : formatOptionLabel(reason) || "(Empty value)";
 
 const isOptionList = (values) =>
   Array.isArray(values) &&
@@ -50,11 +79,16 @@ const isOptionList = (values) =>
 // Actual dropdown options always come from MySQL via the API.
 const isRejectionReason = (value) =>
   ["reject / lost", "reject for criminal appearance"].includes(
-    String(value ?? "").trim().toLowerCase(),
+    String(value ?? "")
+      .trim()
+      .toLowerCase(),
   );
 
 const getReasonOptionsForStatus = (status, options) => {
-  const isRejected = String(status ?? "").trim().toLowerCase() === "reject";
+  const isRejected =
+    String(status ?? "")
+      .trim()
+      .toLowerCase() === "reject";
   return options.filter((value) =>
     isRejected ? isRejectionReason(value) : !isRejectionReason(value),
   );
@@ -85,6 +119,9 @@ export default function PineverseVendor() {
   const { colors, isDark } = useTheme();
   const auth = useAuth();
   const { user } = auth;
+  const authReady = ![auth.loading, auth.isLoading, auth.initializing].some(
+    (value) => value === true,
+  );
   // The login API returns a 64-character opaque token.
   // If AuthContext uses another storage key, update this mapping only.
   const token =
@@ -143,22 +180,115 @@ export default function PineverseVendor() {
   const [uploadPopup, setUploadPopup] = useState(null);
 
   const fileInputRef = useRef(null);
+  const logoutStartedRef = useRef(false);
+  const activeTokenRef = useRef(token);
+  activeTokenRef.current = token;
 
   const [page, setPage] = useState(1);
   const pageSize = 10;
+
+  // ==========================================
+  // SESSION EXPIRY / AUTOMATIC LOGOUT
+  // ==========================================
+
+  const handleSessionExpired = () => {
+    // Multiple requests may fail together. Logout only once, and never let
+    // a late response for an older token sign out a newer authenticated user.
+    if (logoutStartedRef.current || activeTokenRef.current !== token) return;
+    logoutStartedRef.current = true;
+
+    setVendors([]);
+    setStatusOptions([]);
+    setReasonOptions([]);
+    setOptionsReady(false);
+    setShowAddModal(false);
+    setShowUploadModal(false);
+    setSelectedFile(null);
+    setForm(initialForm);
+    setEditingId(null);
+    setMessage("");
+    setError("");
+    setUploadPopup(null);
+
+    try {
+      // Reuse the existing AuthContext logout routine used by the sidebar.
+      // The server already considers this session invalid, so do not wait
+      // for a network logout to succeed before removing local access.
+      const logoutResult = auth.logout?.();
+      Promise.resolve(logoutResult).catch(() => {});
+    } catch {
+      // Continue with the local cleanup even if logout throws.
+    } finally {
+      for (const getStorage of [
+        () => window.localStorage,
+        () => window.sessionStorage,
+      ]) {
+        try {
+          const storage = getStorage();
+          ["token", "jwt_token", "user", "authUser"].forEach((key) =>
+            storage.removeItem(key),
+          );
+        } catch {
+          // A storage error must not prevent redirecting to login.
+        }
+      }
+
+      // Replace history and reload auth state. Preserve unrelated settings
+      // (for example theme) instead of clearing all browser storage.
+      window.location.replace("/login");
+    }
+  };
+
+  const requestVendorApi = async (url, options = {}) => {
+    const requestIsStale = () =>
+      logoutStartedRef.current ||
+      activeTokenRef.current !== token ||
+      options.signal?.aborted;
+
+    if (requestIsStale()) return null;
+    if (!token) {
+      handleSessionExpired();
+      return null;
+    }
+
+    const response = await fetch(url, { ...options, cache: "no-store" });
+    if (requestIsStale()) return null;
+
+    // Handle 401 even if a proxy returns an empty body or non-JSON response.
+    if (response.status === 401) {
+      handleSessionExpired();
+      return null;
+    }
+
+    const result = await response.json();
+    if (requestIsStale()) return null;
+
+    // Also accept an explicit expiry response from older API versions.
+    // An ordinary 403 role/permission rejection is NOT a session expiry.
+    if (isExpiredSession(response, result)) {
+      handleSessionExpired();
+      return null;
+    }
+
+    return { response, result };
+  };
 
   // ==========================================
   // FETCH ALL VENDORS
   // ==========================================
 
   const fetchVendors = async () => {
+    if (logoutStartedRef.current) return;
     setLoading(true);
     setOptionsReady(false);
     setError("");
 
     try {
-      const response = await fetch(API_URL, { headers: apiHeaders() });
-      const result = await response.json();
+      const apiResult = await requestVendorApi(API_URL, {
+        headers: apiHeaders(),
+      });
+      if (!apiResult) return;
+      const { response, result } = apiResult;
 
       if (!response.ok || !result.success) {
         throw new Error(result.message || "Failed to fetch vendors");
@@ -196,8 +326,51 @@ export default function PineverseVendor() {
   };
 
   useEffect(() => {
-    fetchVendors();
-  }, [token]);
+    if (authReady) fetchVendors();
+  }, [token, authReady]);
+
+  // Detect backend expiry even when the vendor screen is idle.
+  // Recheck on focus/visibility because browsers may throttle background timers.
+  useEffect(() => {
+    if (!authReady || !token || logoutStartedRef.current) return;
+
+    let controller = null;
+    let disposed = false;
+
+    const checkSession = async () => {
+      if (disposed || controller || logoutStartedRef.current) return;
+      const checkController = new AbortController();
+      controller = checkController;
+
+      try {
+        await requestVendorApi(`${API_URL}?action=options`, {
+          headers: apiHeaders(),
+          signal: checkController.signal,
+        });
+      } catch {
+        // Offline, aborted or temporary server failures are not proof of expiry.
+        // Only a confirmed auth failure may automatically log out the user.
+      } finally {
+        if (controller === checkController) controller = null;
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") checkSession();
+    };
+
+    const timer = window.setInterval(checkSession, SESSION_CHECK_INTERVAL_MS);
+    window.addEventListener("focus", checkSession);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", checkSession);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      controller?.abort();
+    };
+  }, [token, authReady]);
 
   useEffect(() => {
     setPage(1);
@@ -259,25 +432,33 @@ export default function PineverseVendor() {
 
     if (saving) return;
     if (!optionsReady) {
-      setError("Status and reason options are unavailable. Please refresh and try again.");
+      setError(
+        "Status and reason options are unavailable. Please refresh and try again.",
+      );
       return;
     }
     if (
       (form.status !== null && !statusOptions.includes(form.status)) ||
       (form.reason !== null && !filteredReasonOptions.includes(form.reason))
     ) {
-      setError("Please choose a reason allowed for the selected status, or clear the reason.");
+      setError(
+        "Please choose a reason allowed for the selected status, or clear the reason.",
+      );
       return;
     }
     const isEditing = editingId !== null;
-    if (!canEdit || !token || !user?.id) {
+    if (!token) {
+      handleSessionExpired();
+      return;
+    }
+    if (!canEdit || !user?.id) {
       setError("Please sign in again with an Admin or Manager account.");
       return;
     }
     setSaving(true);
 
     try {
-      const response = await fetch(
+      const apiResult = await requestVendorApi(
         `${API_URL}?action=${isEditing ? "edit" : "add"}`,
         {
           method: "POST",
@@ -291,7 +472,8 @@ export default function PineverseVendor() {
         },
       );
 
-      const result = await response.json();
+      if (!apiResult) return;
+      const { response, result } = apiResult;
 
       if (!response.ok || !result.success) {
         throw new Error(
@@ -375,13 +557,14 @@ export default function PineverseVendor() {
       const formData = new FormData();
       formData.append("file", selectedFile);
 
-      const response = await fetch(`${API_URL}?action=upload`, {
+      const apiResult = await requestVendorApi(`${API_URL}?action=upload`, {
         method: "POST",
         headers: apiHeaders(),
         body: formData,
       });
 
-      const result = await response.json();
+      if (!apiResult) return;
+      const { response, result } = apiResult;
       const hasCounts =
         Number.isInteger(result?.inserted) && Number.isInteger(result?.failed);
       const inserted = hasCounts ? result.inserted : 0;
@@ -425,6 +608,7 @@ export default function PineverseVendor() {
       setPage(1);
 
       await fetchVendors();
+      if (logoutStartedRef.current) return;
 
       setUploadPopup({
         type: failed > 0 ? "partial" : "success",
@@ -437,11 +621,13 @@ export default function PineverseVendor() {
         summary,
       });
     } catch (err) {
+      if (logoutStartedRef.current) return;
       // A lost response does not guarantee that the server rolled back.
       setSelectedFile(null);
       if (fileInputRef.current) fileInputRef.current.value = "";
       setShowUploadModal(false);
       await fetchVendors();
+      if (logoutStartedRef.current) return;
       setUploadPopup({
         type: "error",
         title: "Upload could not be confirmed",
@@ -528,9 +714,10 @@ export default function PineverseVendor() {
         .includes(query),
     );
 
-    const currentStatus = vendor.status === null || vendor.status === undefined
-      ? null
-      : `enum:${vendor.status}`;
+    const currentStatus =
+      vendor.status === null || vendor.status === undefined
+        ? null
+        : `enum:${vendor.status}`;
 
     const matchesStatus =
       statusFilter === "all" ||
@@ -608,7 +795,10 @@ export default function PineverseVendor() {
           ? "#2563eb"
           : "#d97706";
     return {
-      label: status === null || status === undefined ? "Pending" : formatOptionLabel(status) || "(Empty value)",
+      label:
+        status === null || status === undefined
+          ? "Pending"
+          : formatOptionLabel(status) || "(Empty value)",
       color,
       background: `${color}15`,
     };
@@ -1162,7 +1352,11 @@ export default function PineverseVendor() {
                       e.target.value === "" ? null : e.target.value.slice(5);
 
                     setForm((previous) =>
-                      updateStatusAndReason(previous, nextStatus, reasonOptions),
+                      updateStatusAndReason(
+                        previous,
+                        nextStatus,
+                        reasonOptions,
+                      ),
                     );
                   }}
                 >
@@ -1195,7 +1389,8 @@ export default function PineverseVendor() {
                   onChange={(e) =>
                     setForm((previous) => ({
                       ...previous,
-                      reason: e.target.value === "" ? null : e.target.value.slice(5),
+                      reason:
+                        e.target.value === "" ? null : e.target.value.slice(5),
                     }))
                   }
                 >
@@ -1209,8 +1404,8 @@ export default function PineverseVendor() {
                 {existingReasonInvalid && (
                   <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-amber-600">
                     <span>
-                      Existing reason ({getReasonLabel(form.reason)}) is not allowed
-                      for this status. Choose a new reason or clear it.
+                      Existing reason ({getReasonLabel(form.reason)}) is not
+                      allowed for this status. Choose a new reason or clear it.
                     </span>
                     <button
                       type="button"
@@ -1225,7 +1420,10 @@ export default function PineverseVendor() {
                   </div>
                 )}
                 {optionsReady && filteredReasonOptions.length === 0 && (
-                  <p className="mt-2 text-xs" style={{ color: colors.textMuted }}>
+                  <p
+                    className="mt-2 text-xs"
+                    style={{ color: colors.textMuted }}
+                  >
                     No reason options are configured for this status.
                   </p>
                 )}
