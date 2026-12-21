@@ -1059,7 +1059,7 @@ export default function PineverseVendor() {
             >
               <tr>
                 {[
-                  // "ID",
+                  "Sr. No.",
                   "Vendor Name",
                   "Mobile Number",
                   "City",
@@ -1067,13 +1067,16 @@ export default function PineverseVendor() {
                   "Reason",
                   "Remark",
                   "Created At",
-                  "Updated At",
                   "Edited By",
                   "Actions",
                 ].map((heading) => (
                   <th
                     key={heading}
-                    className="px-5 py-4 font-semibold opacity-70"
+                    className={`px-5 py-4 font-semibold opacity-70 ${
+                      heading === "Sr. No." || heading === "Actions"
+                        ? "text-center"
+                        : ""
+                    }`}
                   >
                     {heading}
                   </th>
@@ -1113,7 +1116,7 @@ export default function PineverseVendor() {
                   </td>
                 </tr>
               ) : (
-                paginatedVendors.map((vendor) => {
+                paginatedVendors.map((vendor, index) => {
                   const status = getStatus(vendor.status);
 
                   return (
@@ -1124,7 +1127,12 @@ export default function PineverseVendor() {
                         borderColor: cardStyle.borderColor,
                       }}
                     >
-                      {/* <td className="px-5 py-4 opacity-60">#{vendor.id}</td> */}
+                      <td
+                        className="px-5 py-4 text-center font-semibold tabular-nums"
+                        style={{ color: colors.textMuted }}
+                      >
+                        {(currentPage - 1) * pageSize + index + 1}
+                      </td>
 
                       <td className="px-5 py-4">
                         <div className="flex items-center gap-3">
@@ -1165,7 +1173,6 @@ export default function PineverseVendor() {
                         {vendor.remark || "—"}
                       </td>
                       <td className="px-5 py-4">{vendor.created_at || "—"}</td>
-                      <td className="px-5 py-4">{vendor.updated_at || "—"}</td>
                       <td className="px-5 py-4">
                         {vendor.edited_by ? (
                           <div>
@@ -1183,17 +1190,18 @@ export default function PineverseVendor() {
                           <span style={{ color: colors.textMuted }}>—</span>
                         )}
                       </td>
-                      <td className="px-5 py-4">
+                      <td className="px-5 py-4 text-center">
                         {canEdit && (
                           <button
                             type="button"
                             disabled={!optionsReady}
                             onClick={() => openEdit(vendor)}
                             style={primaryButtonStyle}
-                            className="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-sm font-medium hover:opacity-80"
+                            className="inline-flex h-9 w-9 items-center justify-center rounded-full cursor-pointer transition-opacity hover:opacity-80 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-40"
                             title={`Edit ${vendor.name}`}
+                            aria-label={`Edit ${vendor.name}`}
                           >
-                            <Pencil size={15} /> Edit
+                            <Pencil size={16} aria-hidden="true" />
                           </button>
                         )}
                       </td>
