@@ -1241,6 +1241,7 @@ import {
   XCircle,
   X,
   Upload,
+  Pencil,
 } from "lucide-react";
 import { useTheme } from "../context/ThemeContext"; // adjust path as needed
 import { useAuth } from "../context/AuthContext";
@@ -1250,6 +1251,10 @@ const ASSET_BASE_URL = "https://pineapplebyele.com/";
 const KYC_API = `${API_BASE_URL}kycstatus.php`;
 const ACCOUNT_STATUS_API = `${API_BASE_URL}accountstatus.php`;
 const DOCUMENT_UPDATE_API = `${API_BASE_URL}update_vendor_documents.php`;
+// Reuse the mobile profile update API and enum/duplicate endpoints.
+const PROFILE_UPDATE_API = `${API_BASE_URL}update_users.php`;
+const PROFILE_ENUM_API = `${API_BASE_URL}get_enum_options.php`;
+const PROFILE_DUPLICATE_API = `${API_BASE_URL}check_duplicates.php`;
 
 // Only the four KYC document fields supported by the new upload API.
 const DOCUMENT_UPLOAD_FIELDS = {
@@ -1433,7 +1438,7 @@ function InfoRow({ icon: Icon, label, value }) {
 }
 
 // ── Section ────────────────────────────────────────────────────────────────────
-function Section({ title, children }) {
+function Section({ title, children, action }) {
   const { colors } = useTheme();
   return (
     <div
@@ -1445,21 +1450,474 @@ function Section({ title, children }) {
         marginBottom: 16,
       }}
     >
-      <p
-        style={{
-          fontSize: 11,
-          fontWeight: 600,
-          textTransform: "uppercase",
-          letterSpacing: 1.5,
-          color: colors.textMuted,
-          fontFamily: "monospace",
-          marginBottom: 4,
-        }}
-      >
-        {title}
-      </p>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 4 }}>
+        <p
+          style={{
+            fontSize: 11,
+            fontWeight: 600,
+            textTransform: "uppercase",
+            letterSpacing: 1.5,
+            color: colors.textMuted,
+            fontFamily: "monospace",
+            margin: 0,
+          }}
+        >
+          {title}
+        </p>
+        {action}
+      </div>
       {children}
     </div>
+  );
+}
+
+// ── Editable Identity & Business Registration ────────────────────────────────
+// The values and field names mirror ProfileUpdateForm in the mobile app.
+const DEFAULT_GST_OPTIONS = [
+  { value: "registered_business", label: "Registered Business" },
+  { value: "unregistered_business", label: "Unregistered Business" },
+  { value: "special_economic_zone", label: "Special Economic Zone (SEZ)" },
+];
+const DEFAULT_CONSTITUTION_OPTIONS = [
+  { value: "sole_proprietor", label: "Sole Proprietor" },
+  { value: "partnership", label: "Partnership" },
+  { value: "pvt_ltd", label: "Pvt Ltd" },
+  { value: "public_ltd", label: "Public Ltd" },
+  { value: "huf", label: "HUF" },
+];
+
+const BUSINESS_FIELDS = {
+  sole_proprietor: ["registration_number", "registration_role"],
+  partnership: ["partnership_registration_number", "partnership_registration_date"],
+  pvt_ltd: ["director_name", "uin_number"],
+  public_ltd: ["director_name", "uin_number"],
+  huf: ["huf_name"],
+};
+const FIELD_LABELS = {
+  pan_number: "PAN Number",
+  gst_number: "GST Number",
+  aadhar_number: "Aadhaar Number",
+  registration_number: "Registration Number",
+  registration_role: "Registration Role",
+  partnership_registration_number: "Partnership Registration Number",
+  partnership_registration_date: "Registration Date",
+  director_name: "Director Name",
+  uin_number: "UIN Number",
+  huf_name: "Head of Family Name",
+};
+const IDENTITY_FIELDS = [
+  "gst_information", "business_type", "gst_number", "pan_number", "aadhar_number",
+  ...new Set(Object.values(BUSINESS_FIELDS).flat()),
+];
+const UPPERCASE_FIELDS = new Set(["pan_number", "gst_number", "uin_number"]);
+const IDENTITY_VALIDATORS = {
+  pan_number: /^[A-Z]{5}[0-9]{4}[A-Z]$/,
+  gst_number: /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/,
+  aadhar_number: /^[2-9]\d{11}$/,
+};
+
+const cleanIdentityValue = (field, value) => {
+  const text = String(value ?? "").trim();
+  return UPPERCASE_FIELDS.has(field) ? text.toUpperCase() : text;
+};
+const gstIsRequired = (value) => Boolean(value && value !== "unregistered_business");
+const applicableBusinessFields = (type) => BUSINESS_FIELDS[type] || [];
+
+function identitySnapshot(partner) {
+  return Object.fromEntries(IDENTITY_FIELDS.map(field => [
+    field, cleanIdentityValue(field, partner?.[field]),
+  ]));
+}
+
+function buildIdentityChanges(draft, original) {
+  const fields = [
+    "gst_information", "business_type", "pan_number", "aadhar_number",
+    ...applicableBusinessFields(draft.business_type),
+  ];
+  if (gstIsRequired(draft.gst_information)) fields.push("gst_number");
+
+  const changes = {};
+  for (const field of fields) {
+    const actual = cleanIdentityValue(field, draft[field]);
+    if (actual !== original[field]) changes[field] = actual;
+  }
+
+  // Unregistered Business clears an existing GST number, including on save.
+  if (draft.gst_information === "unregistered_business" && original.gst_number) {
+    changes.gst_number = "";
+  }
+  // Do not overwrite unrelated or hidden constitution fields.
+  return changes;
+}
+
+function validateIdentity(draft, gstOptions, typeOptions) {
+  const errors = {};
+  if (!draft.gst_information || !gstOptions.some(o => o.value === draft.gst_information)) {
+    errors.gst_information = "Select GST treatment.";
+  }
+  if (!draft.business_type || !typeOptions.some(o => o.value === draft.business_type)) {
+    errors.business_type = "Select constitution.";
+  }
+
+  for (const field of ["pan_number", "aadhar_number"]) {
+    const value = cleanIdentityValue(field, draft[field]);
+    if (!value) errors[field] = `${FIELD_LABELS[field]} is required.`;
+    else if (!IDENTITY_VALIDATORS[field].test(value)) {
+      errors[field] = field === "pan_number" ? "Enter a valid 10-character PAN." : "Enter a valid 12-digit Aadhaar.";
+    }
+  }
+
+  if (gstIsRequired(draft.gst_information)) {
+    const gst = cleanIdentityValue("gst_number", draft.gst_number);
+    if (!gst) errors.gst_number = "GST number is required for this GST treatment.";
+    else if (!IDENTITY_VALIDATORS.gst_number.test(gst)) errors.gst_number = "Enter a valid 15-character GST number.";
+  }
+
+  return errors;
+}
+
+function normalizeEnumOptions(items, fallback) {
+  const options = Array.isArray(items)
+    ? items.filter(item => item?.value && item?.label).map(item => ({
+        value: String(item.value),
+        label: String(item.label),
+      }))
+    : [];
+  return options.length ? options : fallback;
+}
+
+function enumLabel(options, value) {
+  if (!value) return "";
+  return options.find(option => option.value === value)?.label || String(value).replace(/_/g, " ");
+}
+
+// Verify only changed identifiers, excluding the vendor being edited.
+// Keep the duplicate validation separate from the final API update.
+async function checkIdentityDuplicate(type, value, targetId, token) {
+  const response = await fetch(PROFILE_DUPLICATE_API, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ type, value, exclude_user_id: targetId }),
+  });
+  const result = await response.json();
+  if ([true, 1, "1", "true"].includes(result?.exists) || (String(result?.status).toLowerCase() === "error" && /already exists/i.test(result?.message || ""))) {
+    return true;
+  }
+  if (!response.ok || !result || result.success === false || String(result.status).toLowerCase() === "error") {
+    throw new Error("Unable to complete duplicate validation. Please try again.");
+  }
+  if (![false, 0, "0", "false"].includes(result.exists)) {
+    throw new Error("Unexpected duplicate-check response.");
+  }
+  return false;
+}
+
+function findUpdatedPartner(payload, targetId) {
+  const data = payload?.data ?? payload;
+  if (Array.isArray(data)) {
+    const matched = data.find(item => String((item?.partner ?? item)?.user_id) === String(targetId));
+    return matched?.partner ?? matched ?? null;
+  }
+  const partner = data?.partner ?? data;
+  return String(partner?.user_id) === String(targetId) ? partner : null;
+}
+
+async function saveIdentityChanges(targetId, changes, token) {
+  const body = new FormData();
+  body.append("user_id", targetId);
+  for (const [field, value] of Object.entries(changes)) body.append(field, value);
+
+  // Browser sets the multipart boundary automatically. No document or status
+  // fields are sent. The PHP endpoint must authorize this CRM session/target.
+  const response = await fetch(PROFILE_UPDATE_API, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+    body,
+  });
+  const result = await response.json();
+  const status = String(result?.status ?? "").toLowerCase();
+  if (!response.ok || !result || result.success === false || ["error", "failed", "failure"].includes(status)) {
+    throw new Error(result?.message || "Profile update failed.");
+  }
+
+  // Read back the vendor from the existing profile API instead of assuming
+  // the server saved every registration field. Never show unverified success.
+  let updated;
+  try {
+    const read = await fetch(`${API_BASE_URL}getuser.php/${encodeURIComponent(targetId)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+    });
+    if (!read.ok) throw new Error("Profile reload failed.");
+    updated = findUpdatedPartner(await read.json(), targetId);
+  } catch {
+    throw new Error("Update request completed, but saved values could not be verified. Refresh before retrying.");
+  }
+  const mismatch = !updated || Object.entries(changes).some(([field, value]) =>
+    !Object.prototype.hasOwnProperty.call(updated, field) ||
+    cleanIdentityValue(field, updated[field]) !== cleanIdentityValue(field, value),
+  );
+  if (mismatch) {
+    throw new Error("Could not confirm all changes on the server. Refresh the profile and check update_users.php.");
+  }
+
+  // Only return the submitted fields. Existing KYC/documents/account state
+  // can be updated separately by the CRM.
+  return Object.fromEntries(Object.keys(changes).map(field => [field, updated[field]]));
+}
+
+function IdentityRegistrationPanel({ partner, auth, showToast, onSaved, busy }) {
+  const { colors } = useTheme();
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(() => identitySnapshot(partner));
+  const [original, setOriginal] = useState(() => identitySnapshot(partner));
+  const [errors, setErrors] = useState({});
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState("");
+  const [gstOptions, setGstOptions] = useState(DEFAULT_GST_OPTIONS);
+  const [typeOptions, setTypeOptions] = useState(DEFAULT_CONSTITUTION_OPTIONS);
+  const saveLock = useRef(false);
+  const mountedRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const controller = new AbortController();
+    fetch(PROFILE_ENUM_API, { signal: controller.signal })
+      .then(response => {
+        if (!response.ok) throw new Error("Could not fetch options");
+        return response.json();
+      })
+      .then(result => {
+        if (controller.signal.aborted) return;
+        const data = result?.data || {};
+        setGstOptions(normalizeEnumOptions(data.gst_information, DEFAULT_GST_OPTIONS));
+        setTypeOptions(normalizeEnumOptions(data.business_type, DEFAULT_CONSTITUTION_OPTIONS));
+      })
+      .catch(() => {}); // Same safe defaults as mobile onboarding.
+    return () => {
+      mountedRef.current = false;
+      controller.abort();
+    };
+  }, []);
+
+  const beginEdit = () => {
+    const current = identitySnapshot(partner);
+    setOriginal(current);
+    setDraft({
+      ...current,
+      gst_number: current.gst_information === "unregistered_business" ? "" : current.gst_number,
+    });
+    setErrors({});
+    setFormError("");
+    setEditing(true);
+  };
+
+  const cancelEdit = () => {
+    if (saveLock.current) return;
+    setEditing(false);
+    setErrors({});
+    setFormError("");
+  };
+
+  const setField = (field, value) => {
+    let next = value;
+    if (UPPERCASE_FIELDS.has(field)) next = next.toUpperCase();
+    if (field === "aadhar_number") next = next.replace(/\D/g, "").slice(0, 12);
+    setDraft(previous => ({
+      ...previous,
+      [field]: next,
+      ...(field === "gst_information" && next === "unregistered_business" ? { gst_number: "" } : {}),
+    }));
+    setErrors(previous => {
+      const nextErrors = { ...previous };
+      delete nextErrors[field];
+      if (field === "gst_information") delete nextErrors.gst_number;
+      return nextErrors;
+    });
+    setFormError("");
+  };
+
+  const submit = async event => {
+    event.preventDefault();
+    if (saveLock.current || busy) return;
+    const validation = validateIdentity(draft, gstOptions, typeOptions);
+    setErrors(validation);
+    setFormError("");
+    if (Object.keys(validation).length) {
+      setFormError("Please correct the highlighted fields.");
+      return;
+    }
+    const changes = buildIdentityChanges(draft, original);
+    if (!Object.keys(changes).length) {
+      setFormError("No changes to save.");
+      return;
+    }
+
+    const targetId = partner?.user_id;
+    const token = getDocumentToken(auth);
+    if (!targetId || !token) {
+      setFormError("Please sign in again before editing vendor information.");
+      return;
+    }
+
+    saveLock.current = true;
+    setSaving(true);
+    try {
+      const duplicateChecks = [
+        ["pan_number", "pan"], ["gst_number", "gst"], ["aadhar_number", "aadhar"],
+      ].filter(([field]) => Object.prototype.hasOwnProperty.call(changes, field) && changes[field]);
+      const results = await Promise.all(duplicateChecks.map(async ([field, type]) => [
+        field, await checkIdentityDuplicate(type, changes[field], targetId, token),
+      ]));
+      const duplicateErrors = Object.fromEntries(results.filter(([, exists]) => exists).map(([field]) => [
+        field, `${FIELD_LABELS[field]} already exists.`,
+      ]));
+      if (Object.keys(duplicateErrors).length) {
+        if (mountedRef.current) {
+          setErrors(duplicateErrors);
+          setFormError("Duplicate identifier found.");
+        }
+        return;
+      }
+
+      if (!mountedRef.current) return;
+      const saved = await saveIdentityChanges(targetId, changes, token);
+      if (!mountedRef.current) return;
+      onSaved(targetId, saved);
+      setEditing(false);
+      showToast("Business registration details updated successfully.");
+    } catch (error) {
+      if (mountedRef.current) setFormError(error?.message || "Unable to save changes.");
+    } finally {
+      saveLock.current = false;
+      if (mountedRef.current) setSaving(false);
+    }
+  };
+
+  const inputStyle = field => ({
+    width: "100%",
+    boxSizing: "border-box",
+    color: colors.textPrimary,
+    background: colors.pageBg,
+    border: `1px solid ${errors[field] ? colors.chipRejectedBorder : colors.borderInput}`,
+    borderRadius: 10,
+    padding: "10px 12px",
+    fontSize: 13,
+    outlineColor: colors.accentPrimary,
+    minHeight: 42,
+  });
+  const labelStyle = { display: "block", color: colors.textSecondary, fontSize: 12, fontWeight: 600, marginBottom: 6 };
+  const buttonStyle = primary => ({
+    display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6,
+    padding: "8px 14px", borderRadius: 10,
+    border: `1px solid ${primary ? colors.chipPaidBorder : colors.borderInput}`,
+    background: primary ? colors.chipPaidBg : colors.accentIconBg,
+    color: primary ? colors.chipPaidColor : colors.textPrimary,
+    cursor: saving || busy ? "not-allowed" : "pointer",
+    fontSize: 12, fontWeight: 600, opacity: saving || busy ? 0.65 : 1,
+  });
+
+  const errorText = field => errors[field] && (
+    <p style={{ color: colors.chipRejectedColor, fontSize: 11, margin: "5px 0 0" }} role="alert">{errors[field]}</p>
+  );
+
+  const textField = (field, { required = false, type = "text", maxLength, inputMode } = {}) => (
+    <div key={field} style={{ minWidth: 0 }}>
+      <label htmlFor={`vendor-identity-${field}`} style={labelStyle}>
+        {FIELD_LABELS[field]} {required && <span style={{ color: colors.chipRejectedColor }}>*</span>}
+      </label>
+      <input
+        id={`vendor-identity-${field}`}
+        style={inputStyle(field)}
+        type={type}
+        value={draft[field] ?? ""}
+        onChange={event => setField(field, event.target.value)}
+        maxLength={maxLength}
+        inputMode={inputMode}
+        placeholder={type === "date" ? undefined : `Enter ${FIELD_LABELS[field].toLowerCase()}`}
+        aria-invalid={Boolean(errors[field])}
+        autoComplete="off"
+        disabled={saving}
+      />
+      {errorText(field)}
+    </div>
+  );
+
+  const selectField = (field, title, options, placeholder) => (
+    <div style={{ minWidth: 0 }}>
+      <label htmlFor={`vendor-identity-${field}`} style={labelStyle}>
+        {title} <span style={{ color: colors.chipRejectedColor }}>*</span>
+      </label>
+      <select
+        id={`vendor-identity-${field}`}
+        value={draft[field]}
+        onChange={event => setField(field, event.target.value)}
+        style={inputStyle(field)}
+        disabled={saving}
+        aria-invalid={Boolean(errors[field])}
+      >
+        <option value="">{placeholder}</option>
+        {draft[field] && !options.some(option => option.value === draft[field]) && (
+          <option value={draft[field]} disabled>{enumLabel(options, draft[field])} (select a valid option)</option>
+        )}
+        {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+      </select>
+      {errorText(field)}
+    </div>
+  );
+
+  const extraReadOnly = (
+    <>
+      {partner.msme_register !== null && partner.msme_register !== undefined && partner.msme_register !== "" && (
+        <InfoRow icon={Check} label="MSME Registered" value={Number(partner.msme_register) === 1 ? "Yes" : "No"} />
+      )}
+      <InfoRow icon={Hash} label="Udyam Number" value={partner.udyam_number} />
+    </>
+  );
+
+  return (
+    <Section
+      title="Identity & Business Registration"
+      action={!editing && (
+        <button type="button" onClick={beginEdit} disabled={busy} style={buttonStyle(false)}>
+          <Pencil size={13} /> Edit
+        </button>
+      )}
+    >
+      {editing ? (
+        <form onSubmit={submit} noValidate style={{ display: "grid", gap: 14, marginTop: 14 }}>
+          {selectField("gst_information", "GST Treatment", gstOptions, "Select GST treatment")}
+          {selectField("business_type", "Constitution", typeOptions, "Select constitution")}
+          {applicableBusinessFields(draft.business_type).map(field => textField(field, {
+            type: field === "partnership_registration_date" ? "date" : "text",
+          }))}
+          {gstIsRequired(draft.gst_information) && textField("gst_number", { required: true, maxLength: 15 })}
+          {textField("pan_number", { required: true, maxLength: 10 })}
+          {textField("aadhar_number", { required: true, maxLength: 12, inputMode: "numeric" })}
+          {formError && <div role="alert" style={{ background: colors.chipRejectedBg, border: `1px solid ${colors.chipRejectedBorder}`, color: colors.chipRejectedColor, borderRadius: 8, padding: 10, fontSize: 12 }}>{formError}</div>}
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", flexWrap: "wrap" }}>
+            <button type="button" style={buttonStyle(false)} disabled={saving} onClick={cancelEdit}><X size={14} /> Cancel</button>
+            <button type="submit" style={buttonStyle(true)} disabled={saving || busy}><Check size={14} /> {saving ? "Saving..." : "Save Changes"}</button>
+          </div>
+        </form>
+      ) : (
+        <>
+          <InfoRow icon={FileText} label="GST Treatment" value={enumLabel(gstOptions, partner.gst_information || "")} />
+          <InfoRow icon={Building2} label="Constitution" value={enumLabel(typeOptions, partner.business_type || "")} />
+          {applicableBusinessFields(partner.business_type).map(field => (
+            <InfoRow key={field} icon={field === "director_name" || field === "huf_name" ? User : field === "partnership_registration_date" ? Calendar : Hash}
+              label={FIELD_LABELS[field]} value={partner[field]} />
+          ))}
+          {gstIsRequired(partner.gst_information) && <InfoRow icon={Hash} label="GST Number" value={partner.gst_number} />}
+          <InfoRow icon={Hash} label="PAN Number" value={partner.pan_number} />
+          <InfoRow icon={Hash} label="Aadhaar Number" value={partner.aadhar_number} />
+          {!partner.gst_information && !partner.business_type && !partner.pan_number && !partner.aadhar_number && (
+            <p style={{ fontSize: 13, color: colors.textMuted, marginTop: 12 }}>No registration details added.</p>
+          )}
+        </>
+      )}
+      {extraReadOnly}
+    </Section>
   );
 }
 
@@ -1876,11 +2334,15 @@ export default function VendorDetailPage() {
   useEffect(() => () => clearTimeout(toastTimerRef.current), []);
 
   useEffect(() => {
-    fetch(`${API_BASE_URL}getuser.php`)
+    const controller = new AbortController();
+    setLoading(true);
+    setCustomer(null);
+    fetch(`${API_BASE_URL}getuser.php`, { signal: controller.signal })
       .then((r) => r.json())
       .then((data) => {
+        if (controller.signal.aborted) return;
         const all = data.data || data || [];
-        const found = all.find((item) => item.partner?.user_id === userId);
+        const found = all.find((item) => String(item.partner?.user_id) === String(userId));
         if (found) {
           const p = found.partner;
           setCustomer(found);
@@ -1894,8 +2356,9 @@ export default function VendorDetailPage() {
           setAccountStatus(p.accountstatus ?? 1);
         }
       })
-      .catch(console.error)
-      .finally(() => setLoading(false));
+      .catch(error => { if (!controller.signal.aborted) console.error(error); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
   }, [userId]);
 
   const handleDocAction = useCallback(
@@ -2653,72 +3116,21 @@ export default function VendorDetailPage() {
             </div>
           </Section>
 
-          {/* Identity & Business Registration Details */}
-          {(p.pan_number ||
-            p.gst_number ||
-            p.aadhar_number ||
-            p.gst_information ||
-            p.business_type ||
-            p.partnership_registration_date ||
-            p.partnership_registration_number ||
-            p.director_name ||
-            p.uin_number ||
-            p.huf_name ||
-            p.udyam_number ||
-            (p.msme_register !== null &&
-              p.msme_register !== undefined &&
-              p.msme_register !== "")) && (
-            <Section title="Identity & Business Registration">
-              <InfoRow icon={Hash} label="PAN Number" value={p.pan_number} />
-              <InfoRow icon={Hash} label="GST Number" value={p.gst_number} />
-              <InfoRow
-                icon={FileText}
-                label="GST Information"
-                value={p.gst_information}
-              />
-              <InfoRow
-                icon={Building2}
-                label="Business Type"
-                value={p.business_type}
-              />
-              <InfoRow
-                icon={Calendar}
-                label="Partnership Registration Date"
-                value={p.partnership_registration_date}
-              />
-              <InfoRow
-                icon={Hash}
-                label="Partnership Registration Number"
-                value={p.partnership_registration_number}
-              />
-              <InfoRow
-                icon={User}
-                label="Director Name"
-                value={p.director_name}
-              />
-              <InfoRow icon={Hash} label="UIN Number" value={p.uin_number} />
-              <InfoRow icon={User} label="HUF Name" value={p.huf_name} />
-              {p.msme_register !== null &&
-                p.msme_register !== undefined &&
-                p.msme_register !== "" && (
-                  <InfoRow
-                    icon={Check}
-                    label="MSME Registered"
-                    value={Number(p.msme_register) === 1 ? "Yes" : "No"}
-                  />
-                )}
-              <InfoRow
-                icon={Hash}
-                label="Udyam Number"
-                value={p.udyam_number}
-              />
-              <InfoRow
-                icon={Hash}
-                label="Aadhaar Number"
-                value={p.aadhar_number}
-              />
-            </Section>
-          )}
+          {/* Editable identity and business registration; other sections stay unchanged. */}
+          <IdentityRegistrationPanel
+            key={p.user_id}
+            partner={p}
+            auth={auth}
+            showToast={showToast}
+            busy={busyField !== null || uploadingField !== null}
+            onSaved={(targetId, savedFields) => {
+              if (String(activeUserIdRef.current) !== String(targetId)) return;
+              setCustomer(previous => {
+                if (String(previous?.partner?.user_id) !== String(targetId)) return previous;
+                return { ...previous, partner: { ...previous.partner, ...savedFields } };
+              });
+            }}
+          />
 
           <Section title="Account Info">
             <InfoRow
