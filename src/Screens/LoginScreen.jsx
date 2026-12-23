@@ -20,14 +20,35 @@ import { useTheme } from "../context/ThemeContext";
 
 import Logo from "../assets/images/pineLogo.png";
 
+// Choose a readable label for either a bright or dark primary accent.
+function getPrimaryTextColor(accent, isDark) {
+  const value = typeof accent === "string" ? accent.trim() : "";
+  let hex = value.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)?.[1];
+  if (!hex) return isDark ? "#102018" : "#FFFFFF";
+  if (hex.length === 3) hex = [...hex].map((ch) => ch + ch).join("");
+  const rgb = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
+  const linear = rgb.map((v) =>
+    v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4,
+  );
+  const luminance =
+    0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+  return luminance > 0.179 ? "#000000" : "#FFFFFF";
+}
+
 export default function LoginScreen() {
   const navigate = useNavigate();
 
   const { login } = useAuth();
 
-  const { theme, toggleTheme } = useTheme();
+  const {
+    theme,
+    toggleTheme,
+    colors: themeColors = {},
+    isDark: contextIsDark,
+  } = useTheme();
 
-  const isDark = theme === "dark";
+  const isDark =
+    typeof contextIsDark === "boolean" ? contextIsDark : theme === "dark";
 
   const [number, setNumber] = useState("");
   const [password, setPassword] = useState("");
@@ -37,18 +58,38 @@ export default function LoginScreen() {
 
   const [showForgot, setShowForgot] = useState(false);
 
-  // THEME COLORS
-
+  // THEME COLORS - use the same shared tokens as the CRM screens.
+  // Fallbacks are used only if an older ThemeContext lacks a token.
   const colors = {
-    background: isDark ? "#021616" : "#F3F7F7",
-    card: isDark ? "#052727" : "#FFFFFF",
-    input: isDark ? "#021616" : "#F8FAFC",
-    border: isDark ? "#164747" : "#DDE5E7",
-    text: isDark ? "#FFFFFF" : "#142B2B",
-    secondary: isDark ? "#94A3B8" : "#64748B",
-    primary: "#1DA3A3",
-    primaryText: isDark ? "#021616" : "#FFFFFF",
+    background:
+      themeColors.pageBg ??
+      themeColors.background ??
+      (isDark ? "#031A17" : "#F3F7F4"),
+    card:
+      themeColors.cardBg ??
+      themeColors.userCardBg ??
+      themeColors.sidebarBg ??
+      (isDark ? "#192522" : "#FFFFFF"),
+    input: themeColors.inputBg ?? (isDark ? "#101D19" : "#F5F8F6"),
+    border:
+      themeColors.borderMid ??
+      themeColors.borderSubtle ??
+      (isDark ? "#30463B" : "#DDE7DF"),
+    inputBorder:
+      themeColors.borderInput ??
+      themeColors.borderMid ??
+      themeColors.borderSubtle ??
+      (isDark ? "#30463B" : "#DDE7DF"),
+    text: themeColors.textPrimary ?? (isDark ? "#F1F8F4" : "#142B20"),
+    secondary:
+      themeColors.textMuted ??
+      themeColors.textSecondary ??
+      (isDark ? "#9BAFA3" : "#596D61"),
+    primary: themeColors.accentPrimary ?? (isDark ? "#4ADE80" : "#15803D"),
+    accentBg: themeColors.accentIconBg ?? (isDark ? "#153B27" : "#E6F5EA"),
   };
+
+  const primaryText = getPrimaryTextColor(colors.primary, isDark);
 
   // LOGIN
 
@@ -94,17 +135,18 @@ export default function LoginScreen() {
 
   const inputStyle = {
     backgroundColor: colors.input,
-    borderColor: colors.border,
+    borderColor: colors.inputBorder,
     color: colors.text,
   };
 
   return (
     <div
       className="min-h-screen flex items-center justify-center
-      relative px-4 py-10 transition-colors duration-300"
+      relative overflow-hidden px-4 py-10 transition-colors duration-300"
       style={{
         backgroundColor: colors.background,
         color: colors.text,
+        "--login-accent": colors.primary,
       }}
     >
       {/* BACKGROUND DECORATION */}
@@ -113,7 +155,7 @@ export default function LoginScreen() {
         className="absolute top-0 left-0 w-72 h-72
         rounded-full blur-[120px] pointer-events-none"
         style={{
-          backgroundColor: "#1DA3A3",
+          backgroundColor: colors.primary,
           opacity: 0.08,
         }}
       />
@@ -122,7 +164,7 @@ export default function LoginScreen() {
         className="absolute bottom-0 right-0 w-80 h-80
         rounded-full blur-[120px] pointer-events-none"
         style={{
-          backgroundColor: "#1DA3A3",
+          backgroundColor: colors.primary,
           opacity: 0.08,
         }}
       />
@@ -136,11 +178,13 @@ export default function LoginScreen() {
         aria-label="Toggle theme"
         className="absolute top-6 right-6 w-11 h-11
         flex items-center justify-center rounded-xl
-        border transition-all hover:scale-105"
+        border cursor-pointer transition-all hover:scale-105
+        focus-visible:outline focus-visible:outline-2
+        focus-visible:outline-offset-2"
         style={{
           backgroundColor: colors.card,
           borderColor: colors.border,
-          color: colors.text,
+          color: colors.primary,
         }}
       >
         {isDark ? <Sun size={20} /> : <Moon size={20} />}
@@ -149,7 +193,6 @@ export default function LoginScreen() {
       {/* LOGIN CONTAINER */}
 
       <div className="w-full max-w-[420px] relative z-10">
-
         <div
           className="rounded-3xl border p-7 sm:p-9
           shadow-xl transition-colors duration-300"
@@ -159,7 +202,7 @@ export default function LoginScreen() {
           }}
         >
           {/* LOGO */}
-{/* 
+          {/* 
           <div className="flex justify-center mb-6">
             <img
               src={Logo}
@@ -178,10 +221,7 @@ export default function LoginScreen() {
               Welcome Back
             </h1>
 
-            <p
-              className="text-sm"
-              style={{ color: colors.secondary }}
-            >
+            <p className="text-sm" style={{ color: colors.secondary }}>
               Sign in to your PineVerse CRM account
             </p>
           </div>
@@ -195,17 +235,13 @@ export default function LoginScreen() {
               p-3 rounded-xl bg-red-500/10
               border border-red-500/20 text-red-500 text-sm"
             >
-              <AlertCircle
-                size={18}
-                className="shrink-0 mt-0.5"
-              />
+              <AlertCircle size={18} className="shrink-0 mt-0.5" />
 
               <span>{error}</span>
             </div>
           )}
 
           <form onSubmit={handleLogin}>
-
             {/* MOBILE NUMBER */}
 
             <div className="mb-5">
@@ -219,13 +255,14 @@ export default function LoginScreen() {
 
               <div
                 className="flex items-center rounded-xl
-                border px-3 focus-within:border-[#1DA3A3]
-                transition-all"
+                border px-3 focus-within:ring-1
+                focus-within:ring-[var(--login-accent)] transition-all"
                 style={inputStyle}
               >
                 <Phone
                   size={18}
-                  className="text-[#1DA3A3] shrink-0"
+                  className="shrink-0"
+                  style={{ color: colors.primary }}
                 />
 
                 <input
@@ -236,9 +273,7 @@ export default function LoginScreen() {
                   maxLength={10}
                   value={number}
                   onChange={(e) =>
-                    setNumber(
-                      e.target.value.replace(/\D/g, "").slice(0, 10)
-                    )
+                    setNumber(e.target.value.replace(/\D/g, "").slice(0, 10))
                   }
                   placeholder="Enter mobile number"
                   className="w-full min-w-0 bg-transparent
@@ -261,13 +296,14 @@ export default function LoginScreen() {
 
               <div
                 className="flex items-center rounded-xl
-                border px-3 focus-within:border-[#1DA3A3]
-                transition-all"
+                border px-3 focus-within:ring-1
+                focus-within:ring-[var(--login-accent)] transition-all"
                 style={inputStyle}
               >
                 <Lock
                   size={18}
-                  className="text-[#1DA3A3] shrink-0"
+                  className="shrink-0"
+                  style={{ color: colors.primary }}
                 />
 
                 <input
@@ -285,16 +321,12 @@ export default function LoginScreen() {
                 <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
-                  aria-label={
-                    showPassword ? "Hide password" : "Show password"
-                  }
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  className="cursor-pointer transition-opacity hover:opacity-80
+                  focus-visible:outline focus-visible:outline-2 rounded"
                   style={{ color: colors.secondary }}
                 >
-                  {showPassword ? (
-                    <EyeOff size={18} />
-                  ) : (
-                    <Eye size={18} />
-                  )}
+                  {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
                 </button>
               </div>
             </div>
@@ -305,8 +337,8 @@ export default function LoginScreen() {
               <button
                 type="button"
                 onClick={() => setShowForgot(true)}
-                className="text-sm font-medium text-[#1DA3A3]
-                hover:underline"
+                className="text-sm font-medium cursor-pointer hover:underline"
+                style={{ color: colors.primary }}
               >
                 Forgot Password?
               </button>
@@ -319,12 +351,13 @@ export default function LoginScreen() {
               disabled={loading}
               className="w-full flex items-center justify-center
               gap-2 py-3.5 rounded-xl font-semibold
-              transition-all hover:brightness-110
-              active:scale-[0.98]
+              cursor-pointer transition-all hover:brightness-110
+              focus-visible:outline focus-visible:outline-2
+              focus-visible:outline-offset-2 active:scale-[0.98]
               disabled:opacity-60 disabled:cursor-not-allowed"
               style={{
                 backgroundColor: colors.primary,
-                color: colors.primaryText,
+                color: primaryText,
               }}
             >
               {loading ? (
@@ -339,7 +372,6 @@ export default function LoginScreen() {
                 </>
               )}
             </button>
-
           </form>
 
           {/* SECURITY FOOTER */}
@@ -352,8 +384,7 @@ export default function LoginScreen() {
               color: colors.secondary,
             }}
           >
-            <ShieldCheck size={16} className="text-[#1DA3A3]" />
-
+            <ShieldCheck size={16} style={{ color: colors.primary }} />
             Authorized personnel only
           </div>
         </div>
@@ -364,8 +395,7 @@ export default function LoginScreen() {
           className="text-center text-xs mt-6"
           style={{ color: colors.secondary }}
         >
-          © {new Date().getFullYear()} PineVerse.
-          All rights reserved.
+          © {new Date().getFullYear()} PineVerse. All rights reserved.
         </p>
       </div>
 
@@ -401,6 +431,7 @@ export default function LoginScreen() {
                 type="button"
                 onClick={() => setShowForgot(false)}
                 aria-label="Close"
+                className="cursor-pointer hover:opacity-80"
                 style={{ color: colors.secondary }}
               >
                 <X size={21} />
@@ -408,27 +439,29 @@ export default function LoginScreen() {
             </div>
 
             <div
-              className="w-12 h-12 rounded-xl bg-[#1DA3A3]/10
+              className="w-12 h-12 rounded-xl
               flex items-center justify-center mb-4"
+              style={{ backgroundColor: colors.accentBg }}
             >
-              <Lock size={23} className="text-[#1DA3A3]" />
+              <Lock size={23} style={{ color: colors.primary }} />
             </div>
 
             <p
               className="text-sm leading-relaxed mb-6"
               style={{ color: colors.secondary }}
             >
-              Please contact your administrator to verify your
-              identity and reset your account password.
+              Please contact your administrator to verify your identity and
+              reset your account password.
             </p>
 
             <button
               type="button"
               onClick={() => setShowForgot(false)}
-              className="w-full py-3 rounded-xl font-semibold"
+              className="w-full py-3 rounded-xl font-semibold cursor-pointer
+              transition-all hover:brightness-110 active:scale-[0.98]"
               style={{
                 backgroundColor: colors.primary,
-                color: colors.primaryText,
+                color: primaryText,
               }}
             >
               Back to Login
