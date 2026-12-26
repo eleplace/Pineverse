@@ -45,8 +45,37 @@ const isExpiredSession = (response, result) => {
   );
 };
 
-// Dropdown choices come entirely from the API. These helpers only format
-// database values for display and keep the existing dashboard categories.
+// Dropdown values are still loaded from MySQL through the API.
+// Normalize only for comparison/display; always submit a real ENUM value.
+const normalizeOption = (value) =>
+  String(value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ");
+
+const getStatusKey = (value) => {
+  const key = normalizeOption(value);
+  if (!key || key === "pending") return "pending";
+  if (key === "accept" || key === "accepted") return "accept";
+  if (key === "reject" || key === "rejected") return "reject";
+  if (key === "onboard") return "on board";
+  return key;
+};
+
+const getReasonKey = (value) => {
+  const key = normalizeOption(value).replace(/\s*\/\s*/g, " / ");
+  if (key === "ready for vrification") return "ready for verification";
+  if (key === "onboard") return "on board";
+  if (["reject / loss", "reject / lose"].includes(key)) return "reject / lost";
+  if (["call not answer", "call not anser", "call not answered"].includes(key))
+    return "call not answered";
+  if (["call reject", "call rejected"].includes(key)) return "call rejected";
+  if (["call back later", "call later"].includes(key)) return "call later";
+  if (["call busy", "busy"].includes(key)) return "busy";
+  return key;
+};
+
 const acceptedStatuses = ["accept", "on board"];
 const rejectedStatuses = [
   "reject",
@@ -54,15 +83,55 @@ const rejectedStatuses = [
   "reject for criminal appearance",
 ];
 
+const isAcceptedStatus = (status) =>
+  acceptedStatuses.includes(getStatusKey(status));
+const isRejectedStatus = (status) =>
+  rejectedStatuses.includes(getStatusKey(status));
+
+// Prefer the canonical DB spelling when multiple aliases represent one choice.
+const uniqueOptionsBy = (values, getKey) => {
+  const unique = new Map();
+  for (const raw of values) {
+    const key = getKey(raw);
+    if (!normalizeOption(raw) && key !== "pending") continue;
+    if (!unique.has(key) || raw === key) unique.set(key, raw);
+  }
+  return [...unique.values()];
+};
+
+const getStatusOptions = (options) =>
+  uniqueOptionsBy(
+    options.filter((value) => normalizeOption(value)),
+    getStatusKey,
+  );
+
+const getReasonOptions = (options) =>
+  uniqueOptionsBy(
+    options.filter((value) => normalizeOption(value)),
+    getReasonKey,
+  );
+
+// Pending is shown once. If the DB has a pending ENUM, use it; otherwise
+// preserve the existing NULL convention (the original schema allows NULL).
+const resolveStatusValue = (status, options) => {
+  const key = getStatusKey(status);
+  return (
+    options.find((value) => getStatusKey(value) === key) ??
+    (key === "pending" ? null : status)
+  );
+};
+
 const formatOptionLabel = (value) => {
-  if (!value) return "";
-  if (value.toLowerCase() === "accept") return "Accepted";
-  if (value.toLowerCase() === "reject") return "Rejected";
+  if (!normalizeOption(value)) return "";
+  const key = getReasonKey(value);
+  if (key === "accept" || key === "accepted") return "Accepted";
+  if (key === "reject" || key === "rejected") return "Rejected";
+  if (key === "pending") return "Pending";
   // Retain the legacy database value, but describe verified findings.
-  if (value.toLowerCase() === "reject for criminal appearance") {
+  if (key === "reject for criminal appearance") {
     return "Reject - Verified Criminal Background";
   }
-  return value.replace(/(^|\s)\p{L}/gu, (letter) => letter.toUpperCase());
+  return key.replace(/(^|\s)\p{L}/gu, (letter) => letter.toUpperCase());
 };
 
 const getReasonLabel = (reason) =>
@@ -76,33 +145,52 @@ const isOptionList = (values) =>
   values.every((value) => typeof value === "string");
 
 // These are business-rule identifiers, not a static dropdown list.
-// Actual dropdown options always come from MySQL via the API.
+// Actual displayed choices and submitted values always come from the API.
 const isRejectionReason = (value) =>
   ["reject / lost", "reject for criminal appearance"].includes(
-    String(value ?? "")
-      .trim()
-      .toLowerCase(),
+    getReasonKey(value),
+  );
+
+const isAcceptanceReason = (value) =>
+  ["site verification", "ready for verification", "on board"].includes(
+    getReasonKey(value),
+  );
+
+// Call follow-up reasons belong to Pending only. This rule filters API
+// values; it does NOT inject static options or submit unrecognized ENUMs.
+const isCallFollowUpReason = (value) =>
+  ["call not answered", "call later", "call rejected", "busy"].includes(
+    getReasonKey(value),
   );
 
 const getReasonOptionsForStatus = (status, options) => {
-  const isRejected =
-    String(status ?? "")
-      .trim()
-      .toLowerCase() === "reject";
-  return options.filter((value) =>
-    isRejected ? isRejectionReason(value) : !isRejectionReason(value),
+  const key = getStatusKey(status);
+  return options.filter((value) => {
+    if (key === "reject") return isRejectionReason(value);
+    if (key === "accept") return isAcceptanceReason(value);
+    if (key === "pending")
+      return !isRejectionReason(value) && !isAcceptanceReason(value);
+    // Preserve other legacy non-rejection reasons, but keep calls Pending-only.
+    return !isRejectionReason(value) && !isCallFollowUpReason(value);
+  });
+};
+
+const resolveReasonValue = (reason, options) => {
+  if (reason === null || reason === undefined || !normalizeOption(reason))
+    return null;
+  return (
+    options.find((value) => getReasonKey(value) === getReasonKey(reason)) ??
+    reason
   );
 };
 
 const updateStatusAndReason = (previous, status, options) => {
   const allowedReasons = getReasonOptionsForStatus(status, options);
+  const reason = resolveReasonValue(previous.reason, allowedReasons);
   return {
     ...previous,
     status,
-    reason:
-      previous.reason !== null && allowedReasons.includes(previous.reason)
-        ? previous.reason
-        : null,
+    reason: reason !== null && allowedReasons.includes(reason) ? reason : null,
   };
 };
 
@@ -307,12 +395,15 @@ export default function PineverseVendor() {
         );
       }
 
-      setStatusOptions([...new Set(status)]);
-      setReasonOptions([...new Set(reason)]);
+      const nextStatusOptions = getStatusOptions(status);
+      setStatusOptions(nextStatusOptions);
+      setReasonOptions(getReasonOptions(reason));
       setStatusFilter((previous) =>
         previous === "all" ||
         previous === "pending" ||
-        status.some((value) => `enum:${value}` === previous)
+        nextStatusOptions.some(
+          (value) => `enum:${getStatusKey(value)}` === previous,
+        )
           ? previous
           : "all",
       );
@@ -405,8 +496,8 @@ export default function PineverseVendor() {
       name: vendor.name ?? "",
       number: String(vendor.number ?? ""),
       city: vendor.city ?? "",
-      status: vendor.status ?? null,
-      reason: vendor.reason ?? null,
+      status: resolveStatusValue(vendor.status, statusOptions),
+      reason: resolveReasonValue(vendor.reason, reasonOptions),
       remark: vendor.remark ?? "",
     });
     setShowAddModal(true);
@@ -437,8 +528,9 @@ export default function PineverseVendor() {
       );
       return;
     }
+    const statusToSave = resolveStatusValue(form.status, statusOptions);
     if (
-      (form.status !== null && !statusOptions.includes(form.status)) ||
+      (statusToSave !== null && !statusOptions.includes(statusToSave)) ||
       (form.reason !== null && !filteredReasonOptions.includes(form.reason))
     ) {
       setError(
@@ -465,7 +557,7 @@ export default function PineverseVendor() {
           headers: apiHeaders(true),
           body: JSON.stringify({
             ...form,
-            status: form.status,
+            status: statusToSave,
             reason: form.reason,
             ...(isEditing ? { id: editingId, edited_by: user.id } : {}),
           }),
@@ -714,16 +806,12 @@ export default function PineverseVendor() {
         .includes(query),
     );
 
-    const currentStatus =
-      vendor.status === null || vendor.status === undefined
-        ? null
-        : `enum:${vendor.status}`;
+    const currentStatus = `enum:${getStatusKey(vendor.status)}`;
 
     const matchesStatus =
       statusFilter === "all" ||
       (statusFilter === "pending"
-        ? !acceptedStatuses.includes(vendor.status) &&
-          !rejectedStatuses.includes(vendor.status)
+        ? !isAcceptedStatus(vendor.status) && !isRejectedStatus(vendor.status)
         : currentStatus === statusFilter);
 
     const createdDate = String(vendor.created_at || "").slice(0, 10);
@@ -764,22 +852,20 @@ export default function PineverseVendor() {
     },
     {
       title: "Accepted",
-      value: vendors.filter((v) => acceptedStatuses.includes(v.status)).length,
+      value: vendors.filter((v) => isAcceptedStatus(v.status)).length,
       icon: UserCheck,
       color: "#16a34a",
     },
     {
       title: "Rejected",
-      value: vendors.filter((v) => rejectedStatuses.includes(v.status)).length,
+      value: vendors.filter((v) => isRejectedStatus(v.status)).length,
       icon: UserX,
       color: "#dc2626",
     },
     {
       title: "Pending / In Progress",
       value: vendors.filter(
-        (v) =>
-          !acceptedStatuses.includes(v.status) &&
-          !rejectedStatuses.includes(v.status),
+        (v) => !isAcceptedStatus(v.status) && !isRejectedStatus(v.status),
       ).length,
       icon: Clock,
       color: "#d97706",
@@ -787,16 +873,16 @@ export default function PineverseVendor() {
   ];
 
   const getStatus = (status) => {
-    const color = acceptedStatuses.includes(status)
+    const color = isAcceptedStatus(status)
       ? "#16a34a"
-      : rejectedStatuses.includes(status)
+      : isRejectedStatus(status)
         ? "#dc2626"
-        : status
+        : getStatusKey(status) !== "pending"
           ? "#2563eb"
           : "#d97706";
     return {
       label:
-        status === null || status === undefined
+        getStatusKey(status) === "pending"
           ? "Pending"
           : formatOptionLabel(status) || "(Empty value)",
       color,
@@ -889,7 +975,10 @@ export default function PineverseVendor() {
             onClick={() => {
               setError("");
               setEditingId(null);
-              setForm(initialForm);
+              setForm({
+                ...initialForm,
+                status: resolveStatusValue(null, statusOptions),
+              });
               setShowAddModal(true);
             }}
             style={primaryButtonStyle}
@@ -1029,11 +1118,16 @@ export default function PineverseVendor() {
             >
               <option value="all">All Status</option>
               <option value="pending">Pending / In Progress</option>
-              {statusOptions.map((value) => (
-                <option key={value} value={`enum:${value}`}>
-                  {formatOptionLabel(value) || "(Empty value)"}
-                </option>
-              ))}
+              {statusOptions
+                .filter((value) => getStatusKey(value) !== "pending")
+                .map((value) => (
+                  <option
+                    key={getStatusKey(value)}
+                    value={`enum:${getStatusKey(value)}`}
+                  >
+                    {formatOptionLabel(value) || "(Empty value)"}
+                  </option>
+                ))}
             </select>
 
             <button
@@ -1354,10 +1448,16 @@ export default function PineverseVendor() {
                   style={inputStyle}
                   className={inputClass}
                   disabled={!optionsReady || saving}
-                  value={form.status === null ? "" : `enum:${form.status}`}
+                  value={
+                    getStatusKey(form.status) === "pending"
+                      ? ""
+                      : `enum:${form.status}`
+                  }
                   onChange={(e) => {
                     const nextStatus =
-                      e.target.value === "" ? null : e.target.value.slice(5);
+                      e.target.value === ""
+                        ? resolveStatusValue(null, statusOptions)
+                        : e.target.value.slice(5);
 
                     setForm((previous) =>
                       updateStatusAndReason(
@@ -1369,11 +1469,13 @@ export default function PineverseVendor() {
                   }}
                 >
                   <option value="">Pending</option>
-                  {statusOptions.map((value) => (
-                    <option key={value} value={`enum:${value}`}>
-                      {formatOptionLabel(value) || "(Empty value)"}
-                    </option>
-                  ))}
+                  {statusOptions
+                    .filter((value) => getStatusKey(value) !== "pending")
+                    .map((value) => (
+                      <option key={getStatusKey(value)} value={`enum:${value}`}>
+                        {formatOptionLabel(value) || "(Empty value)"}
+                      </option>
+                    ))}
                 </select>
               </div>
 
