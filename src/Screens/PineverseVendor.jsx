@@ -4,6 +4,9 @@ import {
   UserCheck,
   UserX,
   Clock,
+  CalendarDays,
+  CalendarRange,
+  Calendar,
   Upload,
   Plus,
   Search,
@@ -770,13 +773,20 @@ export default function PineverseVendor() {
   // FILTER AND SEARCH
   // ==========================================
 
-  // Compare calendar dates in India; API timestamps must use IST.
-  const today = new Intl.DateTimeFormat("en-CA", {
+  // MySQL timezone-less timestamps are IST; offset timestamps are converted to IST.
+  const dateFormatter = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Kolkata",
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
-  }).format(new Date());
+  });
+  const indiaDate = (date) => {
+    const parts = Object.fromEntries(
+      dateFormatter.formatToParts(date).map(({ type, value }) => [type, value]),
+    );
+    return `${parts.year}-${parts.month}-${parts.day}`;
+  };
+  const today = indiaDate(new Date());
   const shiftDate = (days) => {
     const date = new Date(`${today}T00:00:00Z`);
     date.setUTCDate(date.getUTCDate() + days);
@@ -784,6 +794,47 @@ export default function PineverseVendor() {
   };
   const yesterday = shiftDate(-1);
   const tomorrow = shiftDate(1);
+  const weekday = new Date(`${today}T00:00:00Z`).getUTCDay();
+  const weekStart = shiftDate(-((weekday + 6) % 7));
+  const monthStart = `${today.slice(0, 7)}-01`;
+  const matchesPeriod = (vendor, period) => {
+    if (period === "all") return true;
+    const raw = String(vendor.created_at ?? "").trim();
+    let date = raw.slice(0, 10);
+    if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw) && raw.length > 10) {
+      const parsed = new Date(raw.replace(" ", "T"));
+      if (Number.isNaN(parsed.getTime())) return false;
+      date = indiaDate(parsed);
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+    if (period === "today") return date === today;
+    if (period === "yesterday") return date === yesterday;
+    if (period === "tomorrow") return date === tomorrow;
+    if (period === "week") return date >= weekStart && date <= today;
+    if (period === "month") return date >= monthStart && date <= today;
+    return false;
+  };
+  const periodCards = [
+    {
+      key: "all",
+      title: "All Time",
+      icon: Users,
+      detail: "All vendor records",
+    },
+    { key: "today", title: "Today", icon: CalendarDays, detail: today },
+    {
+      key: "week",
+      title: "This Week",
+      icon: CalendarRange,
+      detail: `${weekStart} to ${today}`,
+    },
+    {
+      key: "month",
+      title: "This Month",
+      icon: Calendar,
+      detail: `${monthStart} to ${today}`,
+    },
+  ];
   const cities = [
     ...new Set(vendors.map((v) => String(v.city || "").trim()).filter(Boolean)),
   ].sort((a, b) => a.localeCompare(b));
@@ -814,13 +865,7 @@ export default function PineverseVendor() {
         ? !isAcceptedStatus(vendor.status) && !isRejectedStatus(vendor.status)
         : currentStatus === statusFilter);
 
-    const createdDate = String(vendor.created_at || "").slice(0, 10);
-    const matchesDate =
-      dateFilter === "all" ||
-      (dateFilter === "today" && createdDate === today) ||
-      (dateFilter === "yesterday" && createdDate === yesterday) ||
-      (dateFilter === "tomorrow" && createdDate === tomorrow) ||
-      (dateFilter === "month" && createdDate.slice(0, 7) === today.slice(0, 7));
+    const matchesDate = matchesPeriod(vendor, dateFilter);
     const matchesCity =
       !cityFilter ||
       String(vendor.city || "")
@@ -846,25 +891,25 @@ export default function PineverseVendor() {
   const stats = [
     {
       title: "Total Vendors",
-      value: vendors.length,
+      value: filteredVendors.length,
       icon: Users,
       color: "#3b82f6",
     },
     {
       title: "Accepted",
-      value: vendors.filter((v) => isAcceptedStatus(v.status)).length,
+      value: filteredVendors.filter((v) => isAcceptedStatus(v.status)).length,
       icon: UserCheck,
       color: "#16a34a",
     },
     {
       title: "Rejected",
-      value: vendors.filter((v) => isRejectedStatus(v.status)).length,
+      value: filteredVendors.filter((v) => isRejectedStatus(v.status)).length,
       icon: UserX,
       color: "#dc2626",
     },
     {
       title: "Pending / In Progress",
-      value: vendors.filter(
+      value: filteredVendors.filter(
         (v) => !isAcceptedStatus(v.status) && !isRejectedStatus(v.status),
       ).length,
       icon: Clock,
@@ -1004,6 +1049,66 @@ export default function PineverseVendor() {
 
       {!showAddModal && !showUploadModal && renderError()}
 
+      {/* CLICKABLE DATE SUMMARY CARDS */}
+      <div className="grid grid-cols-2 xl:grid-cols-4 gap-4">
+        {periodCards.map((item) => {
+          const Icon = item.icon;
+          const selected = dateFilter === item.key;
+          const count = vendors.filter((vendor) =>
+            matchesPeriod(vendor, item.key),
+          ).length;
+          return (
+            <button
+              key={item.key}
+              type="button"
+              aria-pressed={selected}
+              onClick={() => {
+                setDateFilter(item.key);
+                setPage(1);
+              }}
+              style={{
+                ...cardStyle,
+                borderColor: selected
+                  ? colors.accentPrimary
+                  : cardStyle.borderColor,
+                background: selected
+                  ? colors.accentIconBg
+                  : cardStyle.background,
+                boxShadow: selected
+                  ? `inset 0 3px 0 ${colors.accentPrimary}`
+                  : undefined,
+              }}
+              className="border rounded-xl p-4 text-left shadow-sm transition-all hover:opacity-80 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-medium">{item.title}</span>
+                <Icon size={20} style={{ color: colors.accentPrimary }} />
+              </div>
+              {loading ? (
+                <div className="h-8 w-16 mt-2 rounded bg-gray-400/20 animate-pulse" />
+              ) : (
+                <div className="text-3xl font-bold mt-2 tabular-nums">
+                  {count}
+                </div>
+              )}
+              <p className="text-xs mt-2" style={{ color: colors.textMuted }}>
+                {item.detail}
+              </p>
+            </button>
+          );
+        })}
+      </div>
+      {/* <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold">
+          Vendor summary ·{" "}
+          {periodCards.find((item) => item.key === dateFilter)?.title ||
+            (dateFilter === "yesterday" ? "Yesterday" : "Tomorrow")}
+        </h2>
+        <span className="text-xs" style={{ color: colors.textMuted }}>
+          Summary follows all active filters
+        </span>
+      </div> */}
+
       {/* STATISTICS CARDS */}
 
       <div className="grid grid-cols-2 xl:grid-cols-4 gap-4">
@@ -1094,6 +1199,7 @@ export default function PineverseVendor() {
               <option value="today">Today</option>
               <option value="yesterday">Yesterday</option>
               <option value="tomorrow">Tomorrow</option>
+              <option value="week">This Week</option>
               <option value="month">This Month</option>
             </select>
             <button
@@ -1205,7 +1311,7 @@ export default function PineverseVendor() {
                     <p className="font-semibold">No vendors found</p>
 
                     <p className="text-sm opacity-50 mt-1">
-                      Add a vendor or upload an Excel file
+                      Try changing the filters or add a new vendor
                     </p>
                   </td>
                 </tr>

@@ -22,6 +22,11 @@ const CACHE_TTL = 2 * 60 * 1000;
 
 // ─── Date helpers: DATE ONLY, ignore time ─────────────────────────────────────
 
+function kycValue(value) {
+  if (value == null || String(value).trim() === "") return -1;
+  return Number(value);
+}
+
 function getLocalDateString(date = new Date()) {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -247,7 +252,7 @@ function Chip({ type }) {
     },
   };
 
-  const s = styles[type] || styles.pending;
+  const s = styles[type] || { ...styles.unpaid, label: "Unknown" };
 
   return (
     <span
@@ -317,7 +322,11 @@ export default function Dashboard() {
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
 
-  const [totalJobs, setTotalJobs] = useState(0);
+  const [totalJobs, setTotalJobs] = useState(null);
+  const [totalBids, setTotalBids] = useState(null);
+  const [jobsLoading, setJobsLoading] = useState(true);
+  const [bidsLoading, setBidsLoading] = useState(true);
+  const [vendorError, setVendorError] = useState(false);
 
   // ─── Stat card navigation ─────────────────────────────────────────────────
 
@@ -332,6 +341,8 @@ export default function Dashboard() {
       return;
     }
 
+    setSearch("");
+    setDateFilter("all");
     setFilter(action || "all");
 
     requestAnimationFrame(() => {
@@ -348,15 +359,6 @@ export default function Dashboard() {
     let cancelled = false;
 
     async function fetchVendors() {
-      const cached = readCache();
-
-      if (cached) {
-        setVendors(cached);
-        setLoading(false);
-        setSubsDone(true);
-        return;
-      }
-
       let vendorsOnly = [];
 
       try {
@@ -375,7 +377,8 @@ export default function Dashboard() {
           ? data
           : Array.isArray(data?.data)
             ? data.data
-            : [];
+            : null;
+        if (!all) throw new Error("Invalid vendor response");
 
         // Support both nested and flat database records.
         vendorsOnly = all
@@ -398,7 +401,11 @@ export default function Dashboard() {
           });
       } catch (err) {
         console.error("Vendor fetch failed:", err);
-        setLoading(false);
+        if (!cancelled) {
+          setVendorError(true);
+          setLoading(false);
+          setSubsDone(true);
+        }
         return;
       }
 
@@ -422,7 +429,7 @@ export default function Dashboard() {
         if (!userId) {
           return {
             ...item,
-            subscription_status: "unpaid",
+            subscription_status: "unknown",
           };
         }
 
@@ -431,7 +438,10 @@ export default function Dashboard() {
             `${BASE_URL2.replace(/\/$/, "")}/checkActiveSubscription/${userId}`,
           );
 
+          if (!subRes.ok) throw new Error(`Subscription API: ${subRes.status}`);
           const subData = await subRes.json();
+          if (typeof subData?.hasActiveSubscription !== "boolean")
+            throw new Error("Invalid subscription response");
 
           return {
             ...item,
@@ -443,7 +453,7 @@ export default function Dashboard() {
         } catch {
           return {
             ...item,
-            subscription_status: "unpaid",
+            subscription_status: "unknown",
           };
         }
       });
@@ -455,7 +465,6 @@ export default function Dashboard() {
 
         setVendors(validVendors);
         setSubsDone(true);
-        writeCache(validVendors);
       }
     }
 
@@ -466,39 +475,59 @@ export default function Dashboard() {
     };
   }, []);
 
-  // ─── Fetch total jobs ─────────────────────────────────────────────────────
-
+  // Independent job and bid counts.
   useEffect(() => {
-    async function fetchJobs() {
+    const controller = new AbortController();
+    const base = BASE_URL2.replace(/\/$/, "");
+    async function loadCount(path, field, setter, setBusy) {
       try {
-        const res = await fetch(
-          `${BASE_URL2.replace(/\/$/, "")}/getLocations?page=1&limit=1`,
-        );
-
+        const res = await fetch(`${base}/${path}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-
-        setTotalJobs(data.total || 0);
-      } catch (err) {
-        console.log("Jobs fetch error:", err);
+        const raw = data[field];
+        if (
+          data.success === false ||
+          raw == null ||
+          raw === "" ||
+          !Number.isSafeInteger(Number(raw)) ||
+          Number(raw) < 0
+        )
+          throw new Error("Invalid count");
+        if (!controller.signal.aborted) setter(Number(raw));
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          console.error(path, error);
+          setter(null);
+        }
+      } finally {
+        if (!controller.signal.aborted) setBusy(false);
       }
     }
-
-    fetchJobs();
+    loadCount(
+      "getLocations?page=1&limit=1",
+      "total",
+      setTotalJobs,
+      setJobsLoading,
+    );
+    loadCount("getAllBidsForCRM", "count", setTotalBids, setBidsLoading);
+    return () => controller.abort();
   }, []);
 
   // ─── Computed stats ───────────────────────────────────────────────────────
 
   const stats = useMemo(() => {
     const kycVerified = vendors.filter(
-      (v) => Number(v.partner?.kycstatus) === 1,
+      (v) => kycValue(v.partner?.kycstatus) === 1,
     ).length;
 
     const kycPending = vendors.filter(
-      (v) => Number(v.partner?.kycstatus) === 0,
+      (v) => kycValue(v.partner?.kycstatus) === 0,
     ).length;
 
     const kycRejected = vendors.filter(
-      (v) => Number(v.partner?.kycstatus) === 2,
+      (v) => kycValue(v.partner?.kycstatus) === 2,
     ).length;
 
     const paid = vendors.filter((v) => v.subscription_status === "paid").length;
@@ -511,31 +540,33 @@ export default function Dashboard() {
       {
         title: "Total Vendors",
         action: "all",
-        count: vendors.length,
-        growth: "+6 this month",
+        count: vendorError ? null : vendors.length,
+        growth: vendorError
+          ? "Unable to load"
+          : `+${vendors.filter((v) => getVendorCreatedDate(v)?.slice(0, 7) === getLocalDateString().slice(0, 7)).length} joined this month`,
         icon: Users,
         accentColor: colors.accentPrimary,
       },
       {
         title: "KYC Verified",
         action: "kyc",
-        count: kycVerified,
-        growth: "+7 this month",
+        count: vendorError ? null : kycVerified,
+        growth: "Current status",
         icon: ShieldCheck,
         accentColor: colors.accentPrimary,
       },
       {
         title: "Pending KYC",
         action: "pending",
-        count: kycPending,
-        growth: "+5 this month",
+        count: vendorError ? null : kycPending,
+        growth: "Current status",
         icon: ShieldOff,
         accentColor: colors.accentSecondary,
       },
       {
         title: "KYC Rejected",
         action: "rejected",
-        count: kycRejected,
+        count: vendorError ? null : kycRejected,
         growth: "—",
         icon: ShieldOff,
         accentColor: colors.chipRejectedColor,
@@ -543,8 +574,8 @@ export default function Dashboard() {
       {
         title: "Paid Subscriptions",
         action: "paid",
-        count: paid,
-        growth: "+3 this month",
+        count: vendorError ? null : paid,
+        growth: `${vendors.filter((v) => v.subscription_status === "unknown").length} unknown`,
         icon: CreditCard,
         accentColor: colors.accentTertiary,
         subsLoading: !subsDone,
@@ -552,8 +583,8 @@ export default function Dashboard() {
       {
         title: "Unpaid Subscriptions",
         action: "unpaid",
-        count: unpaid,
-        growth: "+9 this month",
+        count: vendorError ? null : unpaid,
+        growth: `${vendors.filter((v) => v.subscription_status === "unknown").length} unknown`,
         icon: XCircle,
         accentColor: colors.textMuted,
         subsLoading: !subsDone,
@@ -562,20 +593,39 @@ export default function Dashboard() {
         title: "All Jobs",
         action: "jobs",
         count: totalJobs,
-        growth: "—",
+        growth: jobsLoading
+          ? "Loading…"
+          : totalJobs === null
+            ? "Unable to load"
+            : "All jobs",
+        ownLoading: jobsLoading,
         icon: Briefcase,
         accentColor: colors.accentQuaternary,
       },
       {
         title: "All Bids",
         action: "bids",
-        count: 0,
-        growth: "—",
+        count: totalBids,
+        growth: bidsLoading
+          ? "Loading…"
+          : totalBids === null
+            ? "Unable to load"
+            : "Including expired",
+        ownLoading: bidsLoading,
         icon: Gavel,
         accentColor: colors.accentQuaternary,
       },
     ];
-  }, [vendors, subsDone, totalJobs, colors]);
+  }, [
+    vendors,
+    subsDone,
+    totalJobs,
+    totalBids,
+    jobsLoading,
+    bidsLoading,
+    vendorError,
+    colors,
+  ]);
 
   // ─── Filtered + sorted vendors ────────────────────────────────────────────
 
@@ -617,15 +667,15 @@ export default function Dashboard() {
 
         switch (filter) {
           case "kyc":
-            matchFilter = Number(p.kycstatus) === 1;
+            matchFilter = kycValue(p.kycstatus) === 1;
             break;
 
           case "pending":
-            matchFilter = Number(p.kycstatus) === 0;
+            matchFilter = kycValue(p.kycstatus) === 0;
             break;
 
           case "rejected":
-            matchFilter = Number(p.kycstatus) === 2;
+            matchFilter = kycValue(p.kycstatus) === 2;
             break;
 
           case "paid":
@@ -749,7 +799,7 @@ export default function Dashboard() {
             <StatCard
               key={s.title}
               {...s}
-              loading={loading || s.subsLoading}
+              loading={s.ownLoading ?? (loading || s.subsLoading)}
               onClick={() => handleStatClick(s.action)}
             />
           ))}
@@ -999,7 +1049,9 @@ export default function Dashboard() {
                           fontSize: 13,
                         }}
                       >
-                        No vendors found
+                        {vendorError
+                          ? "Unable to load vendors"
+                          : "No vendors found"}
                       </p>
                     </td>
                   </tr>
@@ -1021,14 +1073,16 @@ export default function Dashboard() {
                       createdDate >= cutoffDateString &&
                       createdDate <= todayDate;
 
-                    const kycStatus = Number(p.kycstatus);
+                    const kycStatus = kycValue(p.kycstatus);
 
                     const kycType =
                       kycStatus === 1
                         ? "verified"
                         : kycStatus === 2
                           ? "rejected"
-                          : "pending";
+                          : kycStatus === 0
+                            ? "pending"
+                            : "unknown";
 
                     return (
                       <tr
@@ -1156,13 +1210,7 @@ export default function Dashboard() {
                               }}
                             />
                           ) : (
-                            <Chip
-                              type={
-                                item.subscription_status === "paid"
-                                  ? "paid"
-                                  : "unpaid"
-                              }
-                            />
+                            <Chip type={item.subscription_status} />
                           )}
                         </td>
                       </tr>
