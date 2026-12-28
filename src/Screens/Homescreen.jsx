@@ -1,4 +1,3 @@
-
 import { useEffect, useState, useMemo } from "react";
 import {
   Users,
@@ -38,7 +37,9 @@ function getVendorCreatedDate(item) {
 
   if (!value) return null;
 
-  const match = String(value).trim().match(/^(\d{4}-\d{2}-\d{2})/);
+  const match = String(value)
+    .trim()
+    .match(/^(\d{4}-\d{2}-\d{2})/);
 
   if (match) return match[1];
 
@@ -80,10 +81,7 @@ function readCache() {
 
 function writeCache(data) {
   try {
-    localStorage.setItem(
-      CACHE_KEY,
-      JSON.stringify({ ts: Date.now(), data }),
-    );
+    localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data }));
   } catch {
     // Ignore storage errors.
   }
@@ -503,9 +501,7 @@ export default function Dashboard() {
       (v) => Number(v.partner?.kycstatus) === 2,
     ).length;
 
-    const paid = vendors.filter(
-      (v) => v.subscription_status === "paid",
-    ).length;
+    const paid = vendors.filter((v) => v.subscription_status === "paid").length;
 
     const unpaid = vendors.filter(
       (v) => v.subscription_status === "unpaid",
@@ -592,9 +588,7 @@ export default function Dashboard() {
     // Monday is the start of the week.
     const weekStart = new Date();
     weekStart.setHours(0, 0, 0, 0);
-    weekStart.setDate(
-      weekStart.getDate() - ((weekStart.getDay() + 6) % 7),
-    );
+    weekStart.setDate(weekStart.getDate() - ((weekStart.getDay() + 6) % 7));
 
     const weekStartDate = getLocalDateString(weekStart);
 
@@ -605,10 +599,18 @@ export default function Dashboard() {
         // Search filter.
         const matchSearch =
           !q ||
-          String(p.fullname || "").toLowerCase().includes(q) ||
-          String(p.email || "").toLowerCase().includes(q) ||
-          String(p.city || "").toLowerCase().includes(q) ||
-          String(p.phone_number || "").toLowerCase().includes(q);
+          String(p.fullname || "")
+            .toLowerCase()
+            .includes(q) ||
+          String(p.email || "")
+            .toLowerCase()
+            .includes(q) ||
+          String(p.city || "")
+            .toLowerCase()
+            .includes(q) ||
+          String(p.phone_number || "")
+            .toLowerCase()
+            .includes(q);
 
         // KYC / subscription filter.
         let matchFilter = true;
@@ -655,8 +657,7 @@ export default function Dashboard() {
 
               case "week":
                 matchDate =
-                  createdDate >= weekStartDate &&
-                  createdDate <= todayDate;
+                  createdDate >= weekStartDate && createdDate <= todayDate;
                 break;
 
               case "month":
@@ -680,9 +681,7 @@ export default function Dashboard() {
       .sort((a, b) =>
         String(a.partner?.fullname || "")
           .toLowerCase()
-          .localeCompare(
-            String(b.partner?.fullname || "").toLowerCase(),
-          ),
+          .localeCompare(String(b.partner?.fullname || "").toLowerCase()),
       );
   }, [vendors, search, filter, dateFilter, dateFrom, dateTo]);
 
@@ -805,10 +804,7 @@ export default function Dashboard() {
                 border: `1px solid ${colors.borderInput}`,
               }}
             >
-              <Search
-                size={13}
-                style={{ color: colors.textMuted }}
-              />
+              <Search size={13} style={{ color: colors.textMuted }} />
 
               <input
                 type="text"
@@ -985,11 +981,7 @@ export default function Dashboard() {
                             style={{
                               background: colors.accentSkeletonBg,
                               width:
-                                j === 0
-                                  ? "140px"
-                                  : j === 5
-                                    ? "60px"
-                                    : "80px",
+                                j === 0 ? "140px" : j === 5 ? "60px" : "80px",
                               animation: `pulse 1.2s ease-in-out ${i * 0.08}s infinite`,
                             }}
                           />
@@ -1022,8 +1014,7 @@ export default function Dashboard() {
                     const cutoffDate = new Date();
                     cutoffDate.setDate(cutoffDate.getDate() - 6);
 
-                    const cutoffDateString =
-                      getLocalDateString(cutoffDate);
+                    const cutoffDateString = getLocalDateString(cutoffDate);
 
                     const isNewVendor =
                       !!createdDate &&
@@ -1049,8 +1040,7 @@ export default function Dashboard() {
                           cursor: "pointer",
                         }}
                         onMouseEnter={(e) => {
-                          e.currentTarget.style.background =
-                            colors.rowHoverBg;
+                          e.currentTarget.style.background = colors.rowHoverBg;
                         }}
                         onMouseLeave={(e) => {
                           e.currentTarget.style.background = "transparent";
@@ -1059,10 +1049,7 @@ export default function Dashboard() {
                         {/* Vendor */}
                         <td className="px-6 py-4">
                           <div className="flex items-center gap-3">
-                            <Avatar
-                              name={p.fullname}
-                              pic={p.profilepic}
-                            />
+                            <Avatar name={p.fullname} pic={p.profilepic} />
 
                             <div>
                               <p
@@ -1165,8 +1152,7 @@ export default function Dashboard() {
                               className="h-6 w-14 rounded-full"
                               style={{
                                 background: colors.accentSkeletonBg,
-                                animation:
-                                  "pulse 1.2s ease-in-out infinite",
+                                animation: "pulse 1.2s ease-in-out infinite",
                               }}
                             />
                           ) : (

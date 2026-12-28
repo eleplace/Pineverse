@@ -25,7 +25,8 @@ import {
 import { BASE_URL2 } from "../api/config";
 import { useTheme } from "../context/ThemeContext";
 
-// All fields are read from the existing /getAllBids response.
+// CRM history includes expired and non-expired bids.
+const isExpiredBid = (bid) => bid.isExpired === true;
 const present = (value) =>
   value !== null &&
   value !== undefined &&
@@ -289,6 +290,7 @@ function searchableText(bid) {
     jobDetailsOf(bid).transportDescription,
     jobDetailsOf(bid).goodsType,
     decisionOf(bid).label,
+    isExpiredBid(bid) ? "Expired" : bid.expiryStatus,
     bid.servicesProvided,
     bid.locationProvided,
     inventoryOf(bid).map((item) => item?.title),
@@ -350,6 +352,12 @@ function SummaryBar({ bids }) {
       ),
       colors.accentSecondary,
       IndianRupee,
+    ],
+    [
+      "Expired",
+      bids.filter(isExpiredBid).length,
+      colors.chipRejectedColor ?? "#dc2626",
+      Timer,
     ],
     ["Accepted", counts.accepted, colors.chipVerifiedColor, CheckCircle2],
     ["Pending", counts.pending, colors.chipPendingColor, Timer],
@@ -489,6 +497,30 @@ function StatusChip({ bid }) {
     </span>
   );
 }
+function ExpiryChip({ bid }) {
+  const { colors } = useTheme();
+  if (!isExpiredBid(bid)) return null;
+  return (
+    <span
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 5,
+        background: colors.chipRejectedBg ?? "rgba(220,38,38,.12)",
+        color: colors.chipRejectedColor ?? "#dc2626",
+        border: `1px solid ${colors.chipRejectedBorder ?? "#dc2626"}`,
+        padding: "5px 10px",
+        borderRadius: 20,
+        fontSize: 11,
+        fontWeight: 700,
+        whiteSpace: "nowrap",
+      }}
+    >
+      <Timer size={12} /> Expired
+    </span>
+  );
+}
+
 function PersonCard({ label, person }) {
   const { colors } = useTheme();
   const initials = present(person.name)
@@ -719,6 +751,14 @@ function PaymentDetails({ bid }) {
           ["Pending payment (API)", currency(bid.PendingPayment)],
           ["Full payment status", humanize(bid.fullPaymentStatus)],
           ["Quote validity", bid.validityOfQuote],
+          [
+            "Expiry status",
+            isExpiredBid(bid)
+              ? "Expired"
+              : bid.isExpired === false
+                ? "Not expired"
+                : "Unknown",
+          ],
           ["Quote type", bid.status],
         ]}
         min={145}
@@ -1129,7 +1169,10 @@ function FullDetailsPopup({ bid, onClose }) {
               {currency(amountOf(bid))}
             </strong>
           </div>
-          <StatusChip bid={bid} />
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+            <StatusChip bid={bid} />
+            <ExpiryChip bid={bid} />
+          </div>
         </div>
         <div style={{ ...gridStyle(190), padding: "4px 0" }}>
           <PersonCard label="Vendor / bidder" person={vendorOf(bid)} />
@@ -1289,7 +1332,12 @@ function CompactBidTable({
                 return (
                   <tr
                     key={`${bidIdOf(bid) ?? "bid"}-${index}`}
-                    className="pine-bid-row"
+                    className={`pine-bid-row${isExpiredBid(bid) ? " pine-bid-expired" : ""}`}
+                    style={
+                      isExpiredBid(bid)
+                        ? { background: "rgba(220,38,38,.07)" }
+                        : undefined
+                    }
                   >
                     <td
                       style={{
@@ -1409,7 +1457,12 @@ function CompactBidTable({
                       <div style={secondaryStyle}>{asText(bid.status)}</div>
                     </td>
                     <td style={cellStyle}>
-                      <StatusChip bid={bid} />
+                      <div
+                        style={{ display: "flex", flexWrap: "wrap", gap: 5 }}
+                      >
+                        <StatusChip bid={bid} />
+                        <ExpiryChip bid={bid} />
+                      </div>
                     </td>
                     <td style={{ ...cellStyle, textAlign: "center" }}>
                       <button
@@ -1456,7 +1509,7 @@ export default function AllBidsScreen() {
   const [popup, setPopup] = useState(null);
   const abortRef = useRef(null);
 
-  // Keep existing API endpoint, request method and refresh/cancellation behavior.
+  // Dedicated CRM history endpoint; preserve refresh and cancellation behavior.
   const loadBids = useCallback(async (silent = false) => {
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -1465,9 +1518,12 @@ export default function AllBidsScreen() {
     setRefreshing(silent);
     setError(null);
     try {
-      const res = await fetch(`${BASE_URL2.replace(/\/$/, "")}/getAllBids`, {
-        signal: controller.signal,
-      });
+      const res = await fetch(
+        `${BASE_URL2.replace(/\/$/, "")}/getAllBidsForCRM`,
+        {
+          signal: controller.signal,
+        },
+      );
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (data?.success === false)
@@ -1501,7 +1557,12 @@ export default function AllBidsScreen() {
     return sortBids(
       bids.filter((bid) => {
         const matchesStatus =
-          statusFilter === "all" || decisionOf(bid).key === statusFilter;
+          statusFilter === "all" ||
+          (statusFilter === "expired"
+            ? isExpiredBid(bid)
+            : statusFilter === "active"
+              ? bid.isExpired === false
+              : decisionOf(bid).key === statusFilter);
         return matchesStatus && (!q || searchableText(bid).includes(q));
       }),
       sortBy,
@@ -1527,6 +1588,8 @@ export default function AllBidsScreen() {
 
   const statusFilters = [
     ["all", "All", colors.accentPrimary],
+    ["expired", "Expired", colors.chipRejectedColor ?? "#dc2626"],
+    ["active", "Not expired", colors.chipVerifiedColor],
     ["accepted", "Accepted", colors.chipVerifiedColor],
     ["pending", "Pending / sent", colors.chipPendingColor],
     ["rejected", "Rejected", colors.chipRejectedColor],
@@ -1565,6 +1628,7 @@ export default function AllBidsScreen() {
         .pine-bid-dialog::backdrop { background: rgba(0, 0, 0, .64); backdrop-filter: blur(3px); }
         .pine-bid-dialog button:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
         .pine-bid-row:hover { background: rgba(128, 128, 128, .045); }
+        .pine-bid-expired:hover { background: rgba(220,38,38,.11) !important; }
       `}</style>
 
       <button
