@@ -26,7 +26,10 @@ import { BASE_URL2 } from "../api/config";
 import { useTheme } from "../context/ThemeContext";
 
 // CRM history includes expired and non-expired bids.
-const isExpiredBid = (bid) => bid.isExpired === true;
+const isAcceptedBid = (bid) => decisionOf(bid).key === "accepted";
+const isExpiredBid = (bid) => !isAcceptedBid(bid) && bid.isExpired === true;
+const isNotExpiredBid = (bid) => isAcceptedBid(bid) || bid.isExpired === false;
+const expiryLabel = (bid) => isAcceptedBid(bid) ? "Confirmed" : isExpiredBid(bid) ? "Expired" : isNotExpiredBid(bid) ? "Not expired" : "Unknown";
 const present = (value) =>
   value !== null &&
   value !== undefined &&
@@ -290,7 +293,7 @@ function searchableText(bid) {
     jobDetailsOf(bid).transportDescription,
     jobDetailsOf(bid).goodsType,
     decisionOf(bid).label,
-    isExpiredBid(bid) ? "Expired" : bid.expiryStatus,
+    expiryLabel(bid),
     bid.servicesProvided,
     bid.locationProvided,
     inventoryOf(bid).map((item) => item?.title),
@@ -499,16 +502,17 @@ function StatusChip({ bid }) {
 }
 function ExpiryChip({ bid }) {
   const { colors } = useTheme();
-  if (!isExpiredBid(bid)) return null;
+  const accepted = isAcceptedBid(bid);
+  if (!accepted && !isExpiredBid(bid)) return null;
   return (
     <span
       style={{
         display: "inline-flex",
         alignItems: "center",
         gap: 5,
-        background: colors.chipRejectedBg ?? "rgba(220,38,38,.12)",
-        color: colors.chipRejectedColor ?? "#dc2626",
-        border: `1px solid ${colors.chipRejectedBorder ?? "#dc2626"}`,
+        background: accepted ? (colors.chipVerifiedBg ?? "rgba(22,163,74,.12)") : (colors.chipRejectedBg ?? "rgba(220,38,38,.12)"),
+        color: accepted ? (colors.chipVerifiedColor ?? "#16a34a") : (colors.chipRejectedColor ?? "#dc2626"),
+        border: `1px solid ${accepted ? (colors.chipVerifiedBorder ?? "#16a34a") : (colors.chipRejectedBorder ?? "#dc2626")}`,
         padding: "5px 10px",
         borderRadius: 20,
         fontSize: 11,
@@ -516,7 +520,7 @@ function ExpiryChip({ bid }) {
         whiteSpace: "nowrap",
       }}
     >
-      <Timer size={12} /> Expired
+      {accepted ? <CheckCircle2 size={12} /> : <Timer size={12} />} {accepted ? "Confirmed" : "Expired"}
     </span>
   );
 }
@@ -753,11 +757,7 @@ function PaymentDetails({ bid }) {
           ["Quote validity", bid.validityOfQuote],
           [
             "Expiry status",
-            isExpiredBid(bid)
-              ? "Expired"
-              : bid.isExpired === false
-                ? "Not expired"
-                : "Unknown",
+            expiryLabel(bid),
           ],
           ["Quote type", bid.status],
         ]}
@@ -1169,7 +1169,7 @@ function FullDetailsPopup({ bid, onClose }) {
               {currency(amountOf(bid))}
             </strong>
           </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "nowrap", gap: 6 }}>
             <StatusChip bid={bid} />
             <ExpiryChip bid={bid} />
           </div>
@@ -1254,7 +1254,7 @@ function CompactBidTable({
           aria-label="All bids"
           style={{
             width: "100%",
-            minWidth: 980,
+            minWidth: 1100,
             borderCollapse: "collapse",
             fontSize: 12,
             textAlign: "left",
@@ -1332,11 +1332,13 @@ function CompactBidTable({
                 return (
                   <tr
                     key={`${bidIdOf(bid) ?? "bid"}-${index}`}
-                    className={`pine-bid-row${isExpiredBid(bid) ? " pine-bid-expired" : ""}`}
+                    className={`pine-bid-row${isAcceptedBid(bid) ? " pine-bid-accepted" : isExpiredBid(bid) ? " pine-bid-expired" : ""}`}
                     style={
-                      isExpiredBid(bid)
-                        ? { background: "rgba(220,38,38,.07)" }
-                        : undefined
+                      isAcceptedBid(bid)
+                        ? { background: "rgba(22,163,74,.09)" }
+                        : isExpiredBid(bid)
+                          ? { background: "rgba(220,38,38,.07)" }
+                          : undefined
                     }
                   >
                     <td
@@ -1458,7 +1460,7 @@ function CompactBidTable({
                     </td>
                     <td style={cellStyle}>
                       <div
-                        style={{ display: "flex", flexWrap: "wrap", gap: 5 }}
+                        style={{ display: "flex", alignItems: "center", flexWrap: "nowrap", gap: 6 }}
                       >
                         <StatusChip bid={bid} />
                         <ExpiryChip bid={bid} />
@@ -1561,7 +1563,7 @@ export default function AllBidsScreen() {
           (statusFilter === "expired"
             ? isExpiredBid(bid)
             : statusFilter === "active"
-              ? bid.isExpired === false
+              ? isNotExpiredBid(bid)
               : decisionOf(bid).key === statusFilter);
         return matchesStatus && (!q || searchableText(bid).includes(q));
       }),
@@ -1628,6 +1630,7 @@ export default function AllBidsScreen() {
         .pine-bid-dialog::backdrop { background: rgba(0, 0, 0, .64); backdrop-filter: blur(3px); }
         .pine-bid-dialog button:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
         .pine-bid-row:hover { background: rgba(128, 128, 128, .045); }
+        .pine-bid-accepted:hover { background: rgba(22,163,74,.14) !important; }
         .pine-bid-expired:hover { background: rgba(220,38,38,.11) !important; }
       `}</style>
 
