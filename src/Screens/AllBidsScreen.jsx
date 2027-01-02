@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useNavigate } from "react-router-dom";
 import {
   ArrowLeft,
@@ -21,9 +29,51 @@ import {
   IndianRupee,
   ArrowRight,
   Wallet,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
 import { BASE_URL2 } from "../api/config";
 import { useTheme } from "../context/ThemeContext";
+
+const BIDS_PER_PAGE = 10;
+const BACKGROUND_PAGE_SIZE = 100;
+const BACKGROUND_CONCURRENCY = 3;
+const MEMORY_CACHE_TTL = 2 * 60 * 1000;
+const STALE_REVALIDATE_MS = 30 * 1000;
+const SESSION_CACHE_KEY = "pineverse_all_bids_v1";
+const SESSION_CACHE_MAX_ITEMS = 1200;
+const SESSION_CACHE_MAX_CHARS = 1_500_000;
+
+const INR_FORMATTER = new Intl.NumberFormat("en-IN", {
+  style: "currency",
+  currency: "INR",
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 2,
+});
+const IST_DATE_FORMATTER = new Intl.DateTimeFormat("en-IN", {
+  timeZone: "Asia/Kolkata",
+  day: "2-digit",
+  month: "short",
+  year: "numeric",
+});
+const IST_DATETIME_FORMATTER = new Intl.DateTimeFormat("en-IN", {
+  timeZone: "Asia/Kolkata",
+  day: "2-digit",
+  month: "short",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+let bidsMemoryCache = null;
+
+function getAuthTokenKey() {
+  try {
+    return localStorage.getItem("token") || "";
+  } catch {
+    return "";
+  }
+}
 
 // CRM history includes expired and non-expired bids.
 const isAcceptedBid = (bid) => decisionOf(bid).key === "accepted";
@@ -71,26 +121,13 @@ const amountOf = (bid) =>
 const amountNumber = (bid) => numeric(amountOf(bid));
 const currency = (value) => {
   const n = numeric(value);
-  return n === null
-    ? "—"
-    : new Intl.NumberFormat("en-IN", {
-        style: "currency",
-        currency: "INR",
-        minimumFractionDigits: 0,
-        maximumFractionDigits: 2,
-      }).format(n);
+  return n === null ? "—" : INR_FORMATTER.format(n);
 };
 const dateText = (value, dateOnly = false) => {
   if (!present(value)) return "—";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return asText(value);
-  return date.toLocaleString("en-IN", {
-    timeZone: "Asia/Kolkata",
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    ...(dateOnly ? {} : { hour: "2-digit", minute: "2-digit" }),
-  });
+  return (dateOnly ? IST_DATE_FORMATTER : IST_DATETIME_FORMATTER).format(date);
 };
 const timestamp = (bid) => {
   const t = new Date(
@@ -237,8 +274,7 @@ function decisionOf(bid) {
     return { key: "pending", label: "Quote Sent" };
   return { key: "pending", label: "Pending" };
 }
-function decisionMeta(bid, colors) {
-  const decision = decisionOf(bid);
+function decisionMetaFrom(decision, colors) {
   if (decision.key === "accepted")
     return {
       ...decision,
@@ -271,29 +307,52 @@ function decisionMeta(bid, colors) {
     Icon: Timer,
   };
 }
-function searchableText(bid) {
-  const vendor = vendorOf(bid),
-    customer = customerOf(bid);
-  const pickup = addressOf(bid, "pickup"),
-    drop = addressOf(bid, "drop");
-  return [
+function prepareBidRecord(bid, fallbackIndex = 0) {
+  const id = bidIdOf(bid);
+  const jobId = jobIdOf(bid);
+  const jobName = jobNameOf(bid);
+  const vendor = vendorOf(bid);
+  const customer = customerOf(bid);
+  const pickup = addressOf(bid, "pickup");
+  const drop = addressOf(bid, "drop");
+  const pickupRoute = routeText(pickup);
+  const dropRoute = routeText(drop);
+  const decision = decisionOf(bid);
+  const accepted = decision.key === "accepted";
+  const expired = !accepted && bid.isExpired === true;
+  const notExpired = accepted || bid.isExpired === false;
+  const detail = jobDetailsOf(bid);
+  const amt = amountOf(bid);
+  const amountNum = numeric(amt);
+  const ts = timestamp(bid);
+  const dedupKey = present(id)
+    ? `bid:${String(id)}`
+    : `anon:${String(jobId ?? "")}:${String(vendor.id ?? "")}:${ts}:${amountNum ?? ""}:${fallbackIndex}`;
+
+  const searchText = [
     ...Object.values(vendor),
     ...Object.values(customer),
     ...Object.values(pickup),
     ...Object.values(drop),
-    bidIdOf(bid),
-    jobIdOf(bid),
-    jobNameOf(bid),
-    amountOf(bid),
+    id,
+    jobId,
+    jobName,
+    amt,
     noteOf(bid),
     bid.status,
     bid.activeStatus,
     bid.ActiveUserStatus,
-    jobDetailsOf(bid).status,
-    jobDetailsOf(bid).transportDescription,
-    jobDetailsOf(bid).goodsType,
-    decisionOf(bid).label,
-    expiryLabel(bid),
+    detail.status,
+    detail.transportDescription,
+    detail.goodsType,
+    decision.label,
+    accepted
+      ? "Confirmed"
+      : expired
+        ? "Expired"
+        : notExpired
+          ? "Not expired"
+          : "Unknown",
     bid.servicesProvided,
     bid.locationProvided,
     inventoryOf(bid).map((item) => item?.title),
@@ -303,21 +362,166 @@ function searchableText(bid) {
     .map(String)
     .join(" ")
     .toLowerCase();
+
+  return {
+    bid,
+    dedupKey,
+    rowKey: present(id) ? String(id) : dedupKey,
+    jobGroupKey: String(
+      first(jobId, jobName, id, `ungrouped-${fallbackIndex}`),
+    ),
+    jobNameText: asText(jobName),
+    packingDateText: dateText(detail.dateOfPacking, true),
+    vendorNameText: asText(vendor.name),
+    customerNameText: asText(customer.name),
+    hasCustomerName: present(customer.name),
+    pickupLabel: asText(first(pickup.city, pickupRoute)),
+    dropLabel: asText(first(drop.city, dropRoute)),
+    pickupRoute,
+    dropRoute,
+    amountNum,
+    amountText: currency(amt),
+    quoteTypeText: asText(bid.status),
+    ts,
+    decision,
+    accepted,
+    expired,
+    notExpired,
+    searchText,
+  };
 }
-function sortBids(bids, sortBy) {
-  return [...bids].sort((a, b) => {
+function mergeBidRecords(previous, next) {
+  const map = new Map();
+  for (const record of previous) {
+    map.set(record.dedupKey, record);
+  }
+  for (const record of next) {
+    map.set(record.dedupKey, record);
+  }
+  return [...map.values()];
+}
+function sortBidRecords(records, sortBy) {
+  return [...records].sort((a, b) => {
     if (sortBy === "lowest" || sortBy === "highest") {
-      const av = amountNumber(a),
-        bv = amountNumber(b);
-      if (av === null && bv === null) return timestamp(b) - timestamp(a);
+      const av = a.amountNum;
+      const bv = b.amountNum;
+      if (av === null && bv === null) return b.ts - a.ts;
       if (av === null) return 1;
       if (bv === null) return -1;
-      return (
-        (sortBy === "lowest" ? av - bv : bv - av) || timestamp(b) - timestamp(a)
-      );
+      return (sortBy === "lowest" ? av - bv : bv - av) || b.ts - a.ts;
     }
-    return timestamp(b) - timestamp(a);
+    return b.ts - a.ts;
   });
+}
+function readBidsCache() {
+  const tokenKey = getAuthTokenKey();
+  const now = Date.now();
+  if (
+    bidsMemoryCache &&
+    bidsMemoryCache.tokenKey === tokenKey &&
+    now - bidsMemoryCache.ts <= MEMORY_CACHE_TTL
+  ) {
+    return {
+      records: bidsMemoryCache.records,
+      serverTotal: bidsMemoryCache.serverTotal,
+      shouldRevalidate: now - bidsMemoryCache.ts > STALE_REVALIDATE_MS,
+    };
+  }
+  try {
+    const raw = sessionStorage.getItem(SESSION_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      !parsed ||
+      parsed.tokenKey !== tokenKey ||
+      !Array.isArray(parsed.rawBids) ||
+      typeof parsed.ts !== "number" ||
+      !Number.isFinite(parsed.ts) ||
+      now < parsed.ts ||
+      now - parsed.ts > MEMORY_CACHE_TTL
+    ) {
+      return null;
+    }
+    const records = parsed.rawBids
+      .filter((bid) => bid && typeof bid === "object" && !Array.isArray(bid))
+      .map((bid, index) => prepareBidRecord(bid, index));
+    bidsMemoryCache = {
+      tokenKey,
+      ts: parsed.ts,
+      records,
+      serverTotal: parsed.serverTotal ?? null,
+    };
+    return {
+      records,
+      serverTotal: parsed.serverTotal ?? null,
+      shouldRevalidate: true,
+    };
+  } catch {
+    return null;
+  }
+}
+function writeBidsCache(records, serverTotal = null) {
+  const tokenKey = getAuthTokenKey();
+  const ts = Date.now();
+  bidsMemoryCache = {
+    tokenKey,
+    ts,
+    records,
+    serverTotal,
+  };
+  if (records.length === 0 || records.length > SESSION_CACHE_MAX_ITEMS) return;
+  try {
+    const payload = JSON.stringify({
+      tokenKey,
+      ts,
+      serverTotal,
+      rawBids: records.map((record) => record.bid),
+    });
+    if (payload.length <= SESSION_CACHE_MAX_CHARS) {
+      sessionStorage.setItem(SESSION_CACHE_KEY, payload);
+    }
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+function pageCountFrom(result, limit) {
+  if (
+    result.explicitTotalPages !== null &&
+    result.explicitTotalPages >= 0
+  ) {
+    return Math.max(1, Math.ceil(result.explicitTotalPages));
+  }
+  if (result.knownTotal !== null && result.knownTotal >= 0 && limit > 0) {
+    return Math.max(1, Math.ceil(result.knownTotal / limit));
+  }
+  return 1;
+}
+function getPaginationItems(currentPage, totalPages) {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, index) => index + 1);
+  }
+  if (currentPage <= 3) {
+    return [1, 2, 3, 4, "ellipsis-right", totalPages];
+  }
+  if (currentPage >= totalPages - 2) {
+    return [
+      1,
+      "ellipsis-left",
+      totalPages - 3,
+      totalPages - 2,
+      totalPages - 1,
+      totalPages,
+    ];
+  }
+  return [
+    1,
+    "ellipsis-left",
+    currentPage - 1,
+    currentPage,
+    currentPage + 1,
+    "ellipsis-right",
+    totalPages,
+  ];
 }
 
 const gridStyle = (min = 165) => ({
@@ -327,47 +531,61 @@ const gridStyle = (min = 165) => ({
 });
 const wrapText = { overflowWrap: "anywhere", wordBreak: "normal", minWidth: 0 };
 
-function SummaryBar({ bids }) {
+const SummaryBar = memo(function SummaryBar({ records }) {
   const { colors } = useTheme();
-  const amounts = bids.map(amountNumber).filter((n) => n !== null);
-  const counts = { accepted: 0, pending: 0, rejected: 0, cancelled: 0 };
-  bids.forEach((b) => counts[decisionOf(b).key]++);
+  const stats = useMemo(() => {
+    let minAmount = null;
+    let maxAmount = null;
+    let sumAmount = 0;
+    let amountCount = 0;
+    let expiredCount = 0;
+    const counts = { accepted: 0, pending: 0, rejected: 0, cancelled: 0 };
+
+    for (const record of records) {
+      if (record.amountNum !== null) {
+        minAmount =
+          minAmount === null ? record.amountNum : Math.min(minAmount, record.amountNum);
+        maxAmount =
+          maxAmount === null ? record.amountNum : Math.max(maxAmount, record.amountNum);
+        sumAmount += record.amountNum;
+        amountCount += 1;
+      }
+      if (record.expired) expiredCount += 1;
+      counts[record.decision.key] += 1;
+    }
+
+    return {
+      total: records.length,
+      lowest: currency(minAmount),
+      highest: currency(maxAmount),
+      average: currency(amountCount ? sumAmount / amountCount : null),
+      expiredCount,
+      counts,
+    };
+  }, [records]);
+
   const rows = [
-    ["Total bids", bids.length, colors.accentPrimary, Activity],
-    [
-      "Lowest quote",
-      currency(amounts.length ? Math.min(...amounts) : null),
-      colors.accentPrimary,
-      TrendingDown,
-    ],
-    [
-      "Highest quote",
-      currency(amounts.length ? Math.max(...amounts) : null),
-      colors.chipPaidColor,
-      TrendingUp,
-    ],
-    [
-      "Average quote",
-      currency(
-        amounts.length
-          ? amounts.reduce((a, b) => a + b, 0) / amounts.length
-          : null,
-      ),
-      colors.accentSecondary,
-      IndianRupee,
-    ],
+    ["Total bids", stats.total, colors.accentPrimary, Activity],
+    ["Lowest quote", stats.lowest, colors.accentPrimary, TrendingDown],
+    ["Highest quote", stats.highest, colors.chipPaidColor, TrendingUp],
+    ["Average quote", stats.average, colors.accentSecondary, IndianRupee],
     [
       "Expired",
-      bids.filter(isExpiredBid).length,
+      stats.expiredCount,
       colors.chipRejectedColor ?? "#dc2626",
       Timer,
     ],
-    ["Accepted", counts.accepted, colors.chipVerifiedColor, CheckCircle2],
-    ["Pending", counts.pending, colors.chipPendingColor, Timer],
-    ["Rejected", counts.rejected, colors.chipRejectedColor, XCircle],
+    [
+      "Accepted",
+      stats.counts.accepted,
+      colors.chipVerifiedColor,
+      CheckCircle2,
+    ],
+    ["Pending", stats.counts.pending, colors.chipPendingColor, Timer],
+    ["Rejected", stats.counts.rejected, colors.chipRejectedColor, XCircle],
   ];
-  if (counts.cancelled)
-    rows.push(["Cancelled", counts.cancelled, colors.textMuted, XCircle]);
+  if (stats.counts.cancelled)
+    rows.push(["Cancelled", stats.counts.cancelled, colors.textMuted, XCircle]);
 
   return (
     <div style={{ ...gridStyle(135), marginBottom: 16, gap: 10 }}>
@@ -408,7 +626,7 @@ function SummaryBar({ bids }) {
       ))}
     </div>
   );
-}
+});
 
 function DetailField({ label, value }) {
   const { colors } = useTheme();
@@ -476,9 +694,9 @@ function FieldGrid({ fields, min = 165 }) {
     </div>
   );
 }
-function StatusChip({ bid }) {
+function StatusChip({ bid, decision }) {
   const { colors } = useTheme();
-  const meta = decisionMeta(bid, colors);
+  const meta = decisionMetaFrom(decision ?? decisionOf(bid), colors);
   const Icon = meta.Icon;
   return (
     <span
@@ -500,10 +718,11 @@ function StatusChip({ bid }) {
     </span>
   );
 }
-function ExpiryChip({ bid }) {
+function ExpiryChip({ bid, accepted: acceptedProp, expired: expiredProp }) {
   const { colors } = useTheme();
-  const accepted = isAcceptedBid(bid);
-  if (!accepted && !isExpiredBid(bid)) return null;
+  const accepted = acceptedProp ?? isAcceptedBid(bid);
+  const expired = expiredProp ?? isExpiredBid(bid);
+  if (!accepted && !expired) return null;
   return (
     <span
       style={{
@@ -1188,12 +1407,187 @@ function FullDetailsPopup({ bid, onClose }) {
   );
 }
 
-function CompactBidTable({
-  bids,
+const BidRow = memo(function BidRow({
+  record,
+  serialNumber,
+  colors,
+  cellStyle,
+  actionStyle,
+  secondaryStyle,
+  ellipsis,
+  onCustomer,
+  onDetails,
+}) {
+  return (
+    <tr
+      className={`pine-bid-row${record.accepted ? " pine-bid-accepted" : record.expired ? " pine-bid-expired" : ""}`}
+      style={
+        record.accepted
+          ? { background: "rgba(22,163,74,.09)" }
+          : record.expired
+            ? { background: "rgba(220,38,38,.07)" }
+            : undefined
+      }
+    >
+      <td
+        style={{
+          ...cellStyle,
+          textAlign: "center",
+          color: colors.textMuted,
+          fontVariantNumeric: "tabular-nums",
+        }}
+      >
+        {serialNumber}
+      </td>
+      <td style={cellStyle}>
+        <strong
+          title={record.jobNameText}
+          style={{ ...ellipsis, color: colors.textPrimary }}
+        >
+          {record.jobNameText}
+        </strong>
+        <div style={secondaryStyle}>{record.packingDateText}</div>
+      </td>
+      <td style={cellStyle}>
+        <strong
+          style={{ ...ellipsis, color: colors.textPrimary }}
+          title={record.vendorNameText}
+        >
+          {record.vendorNameText}
+        </strong>
+      </td>
+      <td style={cellStyle}>
+        <button
+          type="button"
+          onClick={() => onCustomer(record.bid)}
+          title="Open customer details"
+          aria-label={`View customer details for ${record.customerNameText}`}
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 6,
+            padding: 0,
+            border: 0,
+            background: "none",
+            color: colors.accentPrimary,
+            fontSize: 12,
+            fontWeight: 700,
+            cursor: "pointer",
+            textAlign: "left",
+            maxWidth: 180,
+          }}
+        >
+          <Users size={14} style={{ flexShrink: 0 }} />
+          <span
+            style={{
+              ...ellipsis,
+              maxWidth: 145,
+              textDecoration: "underline",
+              textUnderlineOffset: 3,
+            }}
+          >
+            {record.hasCustomerName
+              ? record.customerNameText
+              : "Customer details"}
+          </span>
+        </button>
+      </td>
+      <td style={cellStyle}>
+        <div
+          title={record.pickupRoute}
+          style={{
+            ...ellipsis,
+            color: colors.textPrimary,
+            fontWeight: 600,
+          }}
+        >
+          <span
+            style={{
+              color: colors.textMuted,
+              fontSize: 10,
+              marginRight: 5,
+            }}
+          >
+            From
+          </span>
+          {record.pickupLabel}
+        </div>
+        <div
+          title={record.dropRoute}
+          style={{
+            ...ellipsis,
+            marginTop: 5,
+            color: colors.textSecondary,
+          }}
+        >
+          <span
+            style={{
+              color: colors.textMuted,
+              fontSize: 10,
+              marginRight: 5,
+            }}
+          >
+            To
+          </span>
+          {record.dropLabel}
+        </div>
+      </td>
+      <td style={cellStyle}>
+        <strong
+          style={{
+            color: colors.accentPrimary,
+            fontSize: 15,
+            whiteSpace: "nowrap",
+          }}
+        >
+          {record.amountText}
+        </strong>
+        <div style={secondaryStyle}>{record.quoteTypeText}</div>
+      </td>
+      <td style={cellStyle}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            flexWrap: "nowrap",
+            gap: 6,
+          }}
+        >
+          <StatusChip bid={record.bid} decision={record.decision} />
+          <ExpiryChip
+            bid={record.bid}
+            accepted={record.accepted}
+            expired={record.expired}
+          />
+        </div>
+      </td>
+      <td style={{ ...cellStyle, textAlign: "center" }}>
+        <button
+          type="button"
+          onClick={() => onDetails(record.bid)}
+          style={actionStyle}
+          aria-label={`View bid details for ${record.jobNameText}`}
+        >
+          <Eye size={14} /> View
+        </button>
+      </td>
+    </tr>
+  );
+});
+
+const CompactBidTable = memo(function CompactBidTable({
+  records,
+  totalMatching,
+  page,
+  pageSize,
+  totalPages,
   loading,
+  loadingMore,
+  onPageChange,
   onCustomer,
   onDetails,
   emptyMessage,
+  tableRef,
 }) {
   const { colors } = useTheme();
   const columns = [
@@ -1206,41 +1600,80 @@ function CompactBidTable({
     "Status",
     "Details",
   ];
-  const cellStyle = {
-    padding: "12px 13px",
-    verticalAlign: "middle",
-    borderBottom: `1px solid ${colors.borderSubtle}`,
-  };
-  const actionStyle = {
+  const cellStyle = useMemo(
+    () => ({
+      padding: "12px 13px",
+      verticalAlign: "middle",
+      borderBottom: `1px solid ${colors.borderSubtle}`,
+    }),
+    [colors.borderSubtle],
+  );
+  const actionStyle = useMemo(
+    () => ({
+      display: "inline-flex",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 6,
+      padding: "7px 10px",
+      border: `1px solid ${colors.borderInput}`,
+      borderRadius: 8,
+      background: colors.accentIconBg,
+      color: colors.accentPrimary,
+      fontWeight: 700,
+      fontSize: 11,
+      cursor: "pointer",
+      whiteSpace: "nowrap",
+    }),
+    [colors.borderInput, colors.accentIconBg, colors.accentPrimary],
+  );
+  const secondaryStyle = useMemo(
+    () => ({
+      fontSize: 11,
+      color: colors.textMuted,
+      marginTop: 4,
+      lineHeight: 1.35,
+    }),
+    [colors.textMuted],
+  );
+  const ellipsis = useMemo(
+    () => ({
+      display: "block",
+      maxWidth: 190,
+      whiteSpace: "nowrap",
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+    }),
+    [],
+  );
+
+  const startIndex = (page - 1) * pageSize;
+  const startNum = totalMatching === 0 ? 0 : startIndex + 1;
+  const endNum = Math.min(startIndex + pageSize, totalMatching);
+  const paginationItems = useMemo(
+    () => getPaginationItems(page, totalPages),
+    [page, totalPages],
+  );
+
+  const pageButtonBase = {
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
-    gap: 6,
-    padding: "7px 10px",
-    border: `1px solid ${colors.borderInput}`,
+    gap: 5,
+    minWidth: 32,
+    height: 32,
+    padding: "0 10px",
     borderRadius: 8,
+    border: `1px solid ${colors.borderInput}`,
     background: colors.accentIconBg,
     color: colors.accentPrimary,
-    fontWeight: 700,
-    fontSize: 11,
+    fontSize: 12,
+    fontWeight: 650,
     cursor: "pointer",
-    whiteSpace: "nowrap",
   };
-  const secondaryStyle = {
-    fontSize: 11,
-    color: colors.textMuted,
-    marginTop: 4,
-    lineHeight: 1.35,
-  };
-  const ellipsis = {
-    display: "block",
-    maxWidth: 190,
-    whiteSpace: "nowrap",
-    overflow: "hidden",
-    textOverflow: "ellipsis",
-  };
+
   return (
     <section
+      ref={tableRef}
       style={{
         border: `1px solid ${colors.borderMid}`,
         borderRadius: 14,
@@ -1284,7 +1717,7 @@ function CompactBidTable({
           </thead>
           <tbody>
             {loading ? (
-              Array.from({ length: 5 }, (_, index) => (
+              Array.from({ length: 8 }, (_, index) => (
                 <tr key={index}>
                   {columns.map((_, col) => (
                     <td key={col} style={cellStyle}>
@@ -1303,7 +1736,7 @@ function CompactBidTable({
                   ))}
                 </tr>
               ))
-            ) : bids.length === 0 ? (
+            ) : records.length === 0 ? (
               <tr>
                 <td
                   colSpan={columns.length}
@@ -1320,272 +1753,461 @@ function CompactBidTable({
                 </td>
               </tr>
             ) : (
-              bids.map((bid, index) => {
-                const vendor = vendorOf(bid),
-                  customer = customerOf(bid);
-                const pickup = addressOf(bid, "pickup"),
-                  drop = addressOf(bid, "drop");
-                const pickupLabel = asText(
-                  first(pickup.city, routeText(pickup)),
-                );
-                const dropLabel = asText(first(drop.city, routeText(drop)));
-                return (
-                  <tr
-                    key={`${bidIdOf(bid) ?? "bid"}-${index}`}
-                    className={`pine-bid-row${isAcceptedBid(bid) ? " pine-bid-accepted" : isExpiredBid(bid) ? " pine-bid-expired" : ""}`}
-                    style={
-                      isAcceptedBid(bid)
-                        ? { background: "rgba(22,163,74,.09)" }
-                        : isExpiredBid(bid)
-                          ? { background: "rgba(220,38,38,.07)" }
-                          : undefined
-                    }
-                  >
-                    <td
-                      style={{
-                        ...cellStyle,
-                        textAlign: "center",
-                        color: colors.textMuted,
-                        fontVariantNumeric: "tabular-nums",
-                      }}
-                    >
-                      {index + 1}
-                    </td>
-                    <td style={cellStyle}>
-                      <strong
-                        title={asText(jobNameOf(bid))}
-                        style={{ ...ellipsis, color: colors.textPrimary }}
-                      >
-                        {asText(jobNameOf(bid))}
-                      </strong>
-                      <div style={secondaryStyle}>
-                        {dateText(jobDetailsOf(bid).dateOfPacking, true)}
-                      </div>
-                    </td>
-                    <td style={cellStyle}>
-                      <strong
-                        style={{ ...ellipsis, color: colors.textPrimary }}
-                        title={asText(vendor.name)}
-                      >
-                        {asText(vendor.name)}
-                      </strong>
-                    </td>
-                    <td style={cellStyle}>
-                      <button
-                        type="button"
-                        onClick={() => onCustomer(bid)}
-                        title="Open customer details"
-                        aria-label={`View customer details for ${asText(customer.name)}`}
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 6,
-                          padding: 0,
-                          border: 0,
-                          background: "none",
-                          color: colors.accentPrimary,
-                          fontSize: 12,
-                          fontWeight: 700,
-                          cursor: "pointer",
-                          textAlign: "left",
-                          maxWidth: 180,
-                        }}
-                      >
-                        <Users size={14} style={{ flexShrink: 0 }} />
-                        <span
-                          style={{
-                            ...ellipsis,
-                            maxWidth: 145,
-                            textDecoration: "underline",
-                            textUnderlineOffset: 3,
-                          }}
-                        >
-                          {present(customer.name)
-                            ? asText(customer.name)
-                            : "Customer details"}
-                        </span>
-                      </button>
-                    </td>
-                    <td style={cellStyle}>
-                      <div
-                        title={routeText(pickup)}
-                        style={{
-                          ...ellipsis,
-                          color: colors.textPrimary,
-                          fontWeight: 600,
-                        }}
-                      >
-                        <span
-                          style={{
-                            color: colors.textMuted,
-                            fontSize: 10,
-                            marginRight: 5,
-                          }}
-                        >
-                          From
-                        </span>
-                        {pickupLabel}
-                      </div>
-                      <div
-                        title={routeText(drop)}
-                        style={{
-                          ...ellipsis,
-                          marginTop: 5,
-                          color: colors.textSecondary,
-                        }}
-                      >
-                        <span
-                          style={{
-                            color: colors.textMuted,
-                            fontSize: 10,
-                            marginRight: 5,
-                          }}
-                        >
-                          To
-                        </span>
-                        {dropLabel}
-                      </div>
-                    </td>
-                    <td style={cellStyle}>
-                      <strong
-                        style={{
-                          color: colors.accentPrimary,
-                          fontSize: 15,
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {currency(amountOf(bid))}
-                      </strong>
-                      <div style={secondaryStyle}>{asText(bid.status)}</div>
-                    </td>
-                    <td style={cellStyle}>
-                      <div
-                        style={{ display: "flex", alignItems: "center", flexWrap: "nowrap", gap: 6 }}
-                      >
-                        <StatusChip bid={bid} />
-                        <ExpiryChip bid={bid} />
-                      </div>
-                    </td>
-                    <td style={{ ...cellStyle, textAlign: "center" }}>
-                      <button
-                        type="button"
-                        onClick={() => onDetails(bid)}
-                        style={actionStyle}
-                        aria-label={`View bid details for ${asText(jobNameOf(bid))}`}
-                      >
-                        <Eye size={14} /> View
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })
+              records.map((record, index) => (
+                <BidRow
+                  key={record.rowKey}
+                  record={record}
+                  serialNumber={startIndex + index + 1}
+                  colors={colors}
+                  cellStyle={cellStyle}
+                  actionStyle={actionStyle}
+                  secondaryStyle={secondaryStyle}
+                  ellipsis={ellipsis}
+                  onCustomer={onCustomer}
+                  onDetails={onDetails}
+                />
+              ))
             )}
           </tbody>
         </table>
       </div>
-      {!loading && bids.length > 0 && (
-        <div
+      {!loading && totalMatching > 0 && (
+        <nav
+          aria-label="Bids pagination"
           style={{
-            padding: "10px 14px",
-            color: colors.textMuted,
-            fontSize: 11,
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 12,
+            padding: "12px 14px",
+            borderTop: `1px solid ${colors.borderSubtle}`,
           }}
         >
-          Showing {bids.length} {bids.length === 1 ? "bid" : "bids"}
-        </div>
+          <span
+            style={{
+              color: colors.textMuted,
+              fontSize: 12,
+              fontVariantNumeric: "tabular-nums",
+            }}
+          >
+            Showing {startNum}–{endNum} of {totalMatching}{" "}
+            {totalMatching === 1 ? "bid" : "bids"} · Page {page} of {totalPages}
+            {loadingMore ? " (loading more…)" : ""}
+          </span>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 6,
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => onPageChange(page - 1)}
+              disabled={page <= 1}
+              aria-label="Previous page"
+              style={{
+                ...pageButtonBase,
+                opacity: page <= 1 ? 0.45 : 1,
+              }}
+            >
+              <ChevronLeft size={14} /> Previous
+            </button>
+
+            {paginationItems.map((item) =>
+              typeof item === "number" ? (
+                <button
+                  key={item}
+                  type="button"
+                  onClick={() => onPageChange(item)}
+                  aria-label={`Page ${item}`}
+                  aria-current={item === page ? "page" : undefined}
+                  style={{
+                    ...pageButtonBase,
+                    padding: "0 8px",
+                    fontVariantNumeric: "tabular-nums",
+                    background:
+                      item === page
+                        ? colors.accentPrimary
+                        : colors.accentIconBg,
+                    color: item === page ? colors.pageBg : colors.accentPrimary,
+                    borderColor:
+                      item === page
+                        ? colors.accentPrimary
+                        : colors.borderInput,
+                  }}
+                >
+                  {item}
+                </button>
+              ) : (
+                <span
+                  key={item}
+                  aria-hidden="true"
+                  style={{
+                    padding: "0 4px",
+                    color: colors.textMuted,
+                    fontSize: 12,
+                    userSelect: "none",
+                  }}
+                >
+                  …
+                </span>
+              ),
+            )}
+
+            <button
+              type="button"
+              onClick={() => onPageChange(page + 1)}
+              disabled={page >= totalPages}
+              aria-label="Next page"
+              style={{
+                ...pageButtonBase,
+                opacity: page >= totalPages ? 0.45 : 1,
+              }}
+            >
+              Next <ChevronRight size={14} />
+            </button>
+          </div>
+        </nav>
       )}
     </section>
   );
+});
+
+async function fetchBidsPage(pageNumber, limit, signal, usePaginationParams = true) {
+  const endpoint = `${BASE_URL2.replace(/\/$/, "")}/getAllBidsForCRM`;
+  const url = usePaginationParams
+    ? `${endpoint}?page=${pageNumber}&limit=${limit}`
+    : endpoint;
+  const res = await fetch(url, { signal });
+  if ((res.status === 400 || res.status === 422) && usePaginationParams) {
+    return fetchBidsPage(pageNumber, limit, signal, false);
+  }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  if (data?.success === false) {
+    throw new Error(data.message || "Unable to fetch bids");
+  }
+  const rawList = Array.isArray(data)
+    ? data
+    : (data?.bids ?? data?.data ?? data?.results);
+  if (!Array.isArray(rawList)) throw new Error("Invalid bid response");
+
+  const validList = rawList.filter(
+    (bid) => bid && typeof bid === "object" && !Array.isArray(bid),
+  );
+  const explicitTotalPages = numeric(
+    data?.totalPages ?? data?.pagination?.totalPages ?? data?.meta?.totalPages,
+  );
+  const knownTotal = numeric(
+    data?.total ??
+      data?.totalBids ??
+      data?.totalCount ??
+      data?.pagination?.total ??
+      data?.meta?.total ??
+      data?.count,
+  );
+  const limitFromServer = numeric(
+    data?.limit ?? data?.pagination?.limit ?? data?.meta?.limit,
+  );
+  const explicitHasMore =
+    data?.hasMore === true ||
+    data?.hasNextPage === true ||
+    data?.pagination?.hasMore === true ||
+    data?.pagination?.hasNextPage === true;
+
+  return {
+    rawCount: rawList.length,
+    list: validList,
+    explicitTotalPages,
+    knownTotal,
+    limitFromServer,
+    explicitHasMore,
+  };
+}
+
+// Dedicated CRM history endpoint; fetch first 20 items immediately when paginated
+// and stream remaining pages in the background without blocking initial display.
+async function loadAllBidsProgressive({
+  signal,
+  silent = false,
+  isCurrent,
+  onState,
+}) {
+  let initialLoaded = false;
+  try {
+    const firstPage = await fetchBidsPage(1, BIDS_PER_PAGE, signal);
+    if (!isCurrent()) return;
+
+    const isServerPaginated =
+      firstPage.rawCount <= BIDS_PER_PAGE &&
+      (firstPage.explicitHasMore ||
+        (firstPage.explicitTotalPages !== null &&
+          firstPage.explicitTotalPages > 1) ||
+        (firstPage.knownTotal !== null &&
+          firstPage.knownTotal > firstPage.rawCount));
+
+    let loadedRecords = mergeBidRecords(
+      [],
+      firstPage.list.map((bid, index) => prepareBidRecord(bid, index)),
+    );
+    const initialTotal =
+      firstPage.knownTotal !== null ? firstPage.knownTotal : null;
+
+    if (!isServerPaginated) {
+      writeBidsCache(loadedRecords, loadedRecords.length);
+      onState({
+        bids: loadedRecords,
+        serverTotal: loadedRecords.length,
+        loading: false,
+        refreshing: false,
+        loadingMore: false,
+        error: null,
+      });
+      return;
+    }
+
+    initialLoaded = true;
+    onState({
+      ...(initialTotal !== null ? { serverTotal: initialTotal } : {}),
+      ...(!silent
+        ? {
+            bids: loadedRecords,
+            page: 1,
+            loading: false,
+            refreshing: false,
+          }
+        : {}),
+      loadingMore: true,
+      error: null,
+    });
+
+    // Start at page 1 with the larger page size so items 21-100 are not skipped.
+    const bulkFirst = await fetchBidsPage(1, BACKGROUND_PAGE_SIZE, signal);
+    if (!isCurrent()) return;
+
+    const bulkFirstRecords = mergeBidRecords(
+      [],
+      bulkFirst.list.map((bid, index) => prepareBidRecord(bid, index)),
+    );
+    loadedRecords =
+      bulkFirstRecords.length >= loadedRecords.length
+        ? bulkFirstRecords
+        : mergeBidRecords(loadedRecords, bulkFirstRecords);
+
+    const bulkKnownTotal =
+      bulkFirst.knownTotal !== null ? bulkFirst.knownTotal : initialTotal;
+    onState({
+      ...(!silent ? { bids: loadedRecords } : {}),
+      ...(bulkKnownTotal !== null ? { serverTotal: bulkKnownTotal } : {}),
+    });
+
+    const effectiveLimit = Math.max(
+      1,
+      bulkFirst.limitFromServer ?? (bulkFirst.rawCount || BACKGROUND_PAGE_SIZE),
+    );
+    const bulkPageCount = pageCountFrom(bulkFirst, effectiveLimit);
+
+    if (bulkPageCount > 1) {
+      for (
+        let start = 2;
+        start <= bulkPageCount;
+        start += BACKGROUND_CONCURRENCY
+      ) {
+        const end = Math.min(
+          start + BACKGROUND_CONCURRENCY - 1,
+          bulkPageCount,
+        );
+        const pages = await Promise.all(
+          Array.from({ length: end - start + 1 }, (_, index) =>
+            fetchBidsPage(start + index, BACKGROUND_PAGE_SIZE, signal),
+          ),
+        );
+        if (!isCurrent()) return;
+
+        const newRecords = [];
+        let runningOffset = loadedRecords.length;
+        for (const pageResult of pages) {
+          for (const bid of pageResult.list) {
+            newRecords.push(prepareBidRecord(bid, runningOffset++));
+          }
+        }
+        if (newRecords.length === 0) break;
+        loadedRecords = mergeBidRecords(loadedRecords, newRecords);
+        if (!silent) onState({ bids: loadedRecords });
+      }
+    } else if (bulkFirst.explicitHasMore) {
+      for (let nextPage = 2; nextPage <= 500; nextPage++) {
+        const nextRes = await fetchBidsPage(
+          nextPage,
+          BACKGROUND_PAGE_SIZE,
+          signal,
+        );
+        if (!isCurrent()) return;
+        if (nextRes.list.length === 0) break;
+        const baseOffset = loadedRecords.length;
+        const nextRecords = nextRes.list.map((bid, index) =>
+          prepareBidRecord(bid, baseOffset + index),
+        );
+        loadedRecords = mergeBidRecords(loadedRecords, nextRecords);
+        if (!silent) onState({ bids: loadedRecords });
+        if (!nextRes.explicitHasMore) break;
+      }
+    }
+
+    if (!isCurrent()) return;
+    const finalTotal =
+      bulkKnownTotal !== null
+        ? Math.max(bulkKnownTotal, loadedRecords.length)
+        : loadedRecords.length;
+    writeBidsCache(loadedRecords, finalTotal);
+    onState({
+      ...(silent ? { bids: loadedRecords } : {}),
+      serverTotal: finalTotal,
+    });
+  } catch (err) {
+    if (isCurrent() && err?.name !== "AbortError") {
+      onState({
+        error:
+          initialLoaded && !silent
+            ? `Some additional bids could not be loaded. Showing available bids. ${err?.message || ""}`
+            : err?.message || "Unable to fetch bids",
+      });
+    }
+  } finally {
+    if (isCurrent()) {
+      onState({
+        loading: false,
+        refreshing: false,
+        loadingMore: false,
+      });
+    }
+  }
 }
 
 export default function AllBidsScreen() {
   const { colors } = useTheme();
   const navigate = useNavigate();
-  const [bids, setBids] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [initialSnapshot] = useState(() => readBidsCache());
+  const [bids, setBids] = useState(() => initialSnapshot?.records ?? []);
+  const [loading, setLoading] = useState(() => !initialSnapshot);
+  const [refreshing, setRefreshing] = useState(() =>
+    Boolean(initialSnapshot?.shouldRevalidate),
+  );
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [serverTotal, setServerTotal] = useState(
+    () => initialSnapshot?.serverTotal ?? null,
+  );
   const [error, setError] = useState(null);
-  const [refreshing, setRefreshing] = useState(false);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [sortBy, setSortBy] = useState("newest");
+  const [page, setPage] = useState(1);
   const [popup, setPopup] = useState(null);
   const abortRef = useRef(null);
+  const tableRef = useRef(null);
+  const deferredSearch = useDeferredValue(search);
 
-  // Dedicated CRM history endpoint; preserve refresh and cancellation behavior.
-  const loadBids = useCallback(async (silent = false) => {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setLoading(!silent);
-    setRefreshing(silent);
-    setError(null);
-    try {
-      const res = await fetch(
-        `${BASE_URL2.replace(/\/$/, "")}/getAllBidsForCRM`,
-        {
-          signal: controller.signal,
-        },
-      );
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      if (data?.success === false)
-        throw new Error(data.message || "Unable to fetch bids");
-      const list = Array.isArray(data) ? data : (data?.bids ?? data?.data);
-      if (!Array.isArray(list)) throw new Error("Invalid bid response");
-      if (!controller.signal.aborted)
-        setBids(
-          list.filter(
-            (bid) => bid && typeof bid === "object" && !Array.isArray(bid),
-          ),
-        );
-    } catch (err) {
-      if (!controller.signal.aborted && err?.name !== "AbortError")
-        setError(err?.message || "Unable to fetch bids");
-    } finally {
-      if (!controller.signal.aborted) {
-        setLoading(false);
-        setRefreshing(false);
-      }
-    }
+  const applyFetchState = useCallback((patch) => {
+    if ("bids" in patch) setBids(patch.bids);
+    if ("serverTotal" in patch) setServerTotal(patch.serverTotal);
+    if ("page" in patch) setPage(patch.page);
+    if ("loading" in patch) setLoading(patch.loading);
+    if ("refreshing" in patch) setRefreshing(patch.refreshing);
+    if ("loadingMore" in patch) setLoadingMore(patch.loadingMore);
+    if ("error" in patch) setError(patch.error);
   }, []);
 
-  useEffect(() => {
-    loadBids();
-    return () => abortRef.current?.abort();
-  }, [loadBids]);
+  const startFetch = useCallback(
+    (silent = false) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const { signal } = controller;
+      loadAllBidsProgressive({
+        signal,
+        silent,
+        isCurrent: () => !signal.aborted && abortRef.current === controller,
+        onState: applyFetchState,
+      });
+    },
+    [applyFetchState],
+  );
 
-  const sorted = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return sortBids(
-      bids.filter((bid) => {
-        const matchesStatus =
-          statusFilter === "all" ||
-          (statusFilter === "expired"
-            ? isExpiredBid(bid)
-            : statusFilter === "active"
-              ? isNotExpiredBid(bid)
-              : decisionOf(bid).key === statusFilter);
-        return matchesStatus && (!q || searchableText(bid).includes(q));
-      }),
-      sortBy,
-    );
-  }, [bids, sortBy, statusFilter, search]);
+  const loadBids = useCallback(
+    (silent = false) => {
+      setLoading(!silent);
+      setRefreshing(silent);
+      setLoadingMore(false);
+      setError(null);
+      if (!silent) setPage(1);
+      startFetch(silent);
+    },
+    [startFetch],
+  );
+
+  useEffect(() => {
+    if (initialSnapshot && !initialSnapshot.shouldRevalidate) {
+      return () => abortRef.current?.abort();
+    }
+    startFetch(Boolean(initialSnapshot));
+    return () => abortRef.current?.abort();
+  }, [initialSnapshot, startFetch]);
+
+  const filtered = useMemo(() => {
+    const q = deferredSearch.trim().toLowerCase();
+    if (!q && statusFilter === "all") return bids;
+    return bids.filter((record) => {
+      const matchesStatus =
+        statusFilter === "all" ||
+        (statusFilter === "expired"
+          ? record.expired
+          : statusFilter === "active"
+            ? record.notExpired
+            : record.decision.key === statusFilter);
+      return matchesStatus && (!q || record.searchText.includes(q));
+    });
+  }, [bids, statusFilter, deferredSearch]);
+
+  const sorted = useMemo(
+    () => sortBidRecords(filtered, sortBy),
+    [filtered, sortBy],
+  );
+
+  const totalPages = Math.max(1, Math.ceil(sorted.length / BIDS_PER_PAGE));
+  const currentPage = Math.min(page, totalPages);
+  const visibleBids = useMemo(() => {
+    const start = (currentPage - 1) * BIDS_PER_PAGE;
+    return sorted.slice(start, start + BIDS_PER_PAGE);
+  }, [sorted, currentPage]);
 
   const jobCount = useMemo(
-    () =>
-      new Set(
-        sorted.map((bid, index) =>
-          String(
-            first(
-              jobIdOf(bid),
-              jobNameOf(bid),
-              bidIdOf(bid),
-              `ungrouped-${index}`,
-            ),
-          ),
-        ),
-      ).size,
-    [sorted],
+    () => new Set(filtered.map((record) => record.jobGroupKey)).size,
+    [filtered],
+  );
+
+  const changePage = useCallback(
+    (nextPage) => {
+      const clamped = Math.max(1, Math.min(nextPage, totalPages));
+      setPage(clamped);
+      const top = tableRef.current?.getBoundingClientRect().top ?? 0;
+      if (top < 0) {
+        tableRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    },
+    [totalPages],
+  );
+
+  const handleOpenCustomer = useCallback(
+    (bid) => setPopup({ type: "customer", bid }),
+    [],
+  );
+  const handleOpenDetails = useCallback(
+    (bid) => setPopup({ type: "details", bid }),
+    [],
   );
 
   const statusFilters = [
@@ -1694,12 +2316,16 @@ export default function AllBidsScreen() {
               >
                 {sorted.length} of {bids.length} bids · {jobCount}{" "}
                 {jobCount === 1 ? "job" : "jobs"}
+                {loadingMore &&
+                  (serverTotal && serverTotal > bids.length
+                    ? ` · Loading (${bids.length}/${serverTotal})…`
+                    : " · Loading more…")}
               </p>
             </div>
           </div>
           <button
             type="button"
-            onClick={() => loadBids(true)}
+            onClick={() => loadBids(bids.length > 0)}
             disabled={loading || refreshing}
             style={{
               ...controlStyle,
@@ -1719,7 +2345,7 @@ export default function AllBidsScreen() {
         </div>
       </header>
 
-      {!loading && bids.length > 0 && <SummaryBar bids={bids} />}
+      {!loading && bids.length > 0 && <SummaryBar records={bids} />}
 
       <div
         style={{
@@ -1750,7 +2376,10 @@ export default function AllBidsScreen() {
           <Search size={15} color={colors.textMuted} />
           <input
             value={search}
-            onChange={(event) => setSearch(event.target.value)}
+            onChange={(event) => {
+              setSearch(event.target.value);
+              setPage(1);
+            }}
             aria-label="Search bids"
             placeholder="Search vendor, customer, location, job ID…"
             style={{
@@ -1764,13 +2393,38 @@ export default function AllBidsScreen() {
               minWidth: 0,
             }}
           />
+          {search && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearch("");
+                setPage(1);
+              }}
+              aria-label="Clear search"
+              title="Clear search"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                border: 0,
+                background: "transparent",
+                color: colors.textMuted,
+                cursor: "pointer",
+                padding: 0,
+              }}
+            >
+              <X size={14} />
+            </button>
+          )}
         </div>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           {statusFilters.map(([key, label, color]) => (
             <button
               key={key}
               type="button"
-              onClick={() => setStatusFilter(key)}
+              onClick={() => {
+                setStatusFilter(key);
+                setPage(1);
+              }}
               aria-pressed={statusFilter === key}
               style={{
                 padding: "7px 11px",
@@ -1789,7 +2443,10 @@ export default function AllBidsScreen() {
         </div>
         <select
           value={sortBy}
-          onChange={(event) => setSortBy(event.target.value)}
+          onChange={(event) => {
+            setSortBy(event.target.value);
+            setPage(1);
+          }}
           aria-label="Sort bids"
           style={{
             background: colors.inputBg,
@@ -1834,10 +2491,17 @@ export default function AllBidsScreen() {
       )}
 
       <CompactBidTable
-        bids={sorted}
+        records={visibleBids}
+        totalMatching={sorted.length}
+        page={currentPage}
+        pageSize={BIDS_PER_PAGE}
+        totalPages={totalPages}
         loading={loading}
-        onCustomer={(bid) => setPopup({ type: "customer", bid })}
-        onDetails={(bid) => setPopup({ type: "details", bid })}
+        loadingMore={loadingMore}
+        onPageChange={changePage}
+        onCustomer={handleOpenCustomer}
+        onDetails={handleOpenDetails}
+        tableRef={tableRef}
         emptyMessage={
           statusFilter !== "all" || search.trim()
             ? "No bids match your filters"

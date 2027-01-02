@@ -1,5 +1,13 @@
 import { BASE_URL2 } from "../api/config";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Search,
   RefreshCw,
@@ -11,19 +19,37 @@ import {
   ChevronLeft,
   ChevronRight,
   X,
+  ArrowRight,
+  Eye,
+  Briefcase,
+  Clock,
+  CheckCircle2,
+  Building2,
+  RotateCcw,
 } from "lucide-react";
 import { useTheme } from "../context/ThemeContext";
+
+const IN_DATE_FORMATTER = new Intl.DateTimeFormat("en-IN", {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+});
+const IST_DATETIME_FORMATTER = new Intl.DateTimeFormat("en-IN", {
+  timeZone: "Asia/Kolkata",
+  day: "2-digit",
+  month: "short",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+const INR_NUMBER_FORMATTER = new Intl.NumberFormat("en-IN");
 
 function fmt(value) {
   if (!value) return "—";
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? String(value)
-    : date.toLocaleDateString("en-IN", {
-        day: "numeric",
-        month: "short",
-        year: "numeric",
-      });
+    : IN_DATE_FORMATTER.format(date);
 }
 
 function currentMonthInputValue() {
@@ -31,45 +57,53 @@ function currentMonthInputValue() {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
 }
 
-function matchesDateFilter(value, filter, customMonth) {
-  if (filter === "all") return true;
-  if (!value) return false;
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return false;
+function getDateFilterReference() {
   const now = new Date();
+  const yesterday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate() - 1,
+  );
+  return {
+    nowYear: now.getFullYear(),
+    nowMonth: now.getMonth(),
+    nowDay: now.getDate(),
+    yYear: yesterday.getFullYear(),
+    yMonth: yesterday.getMonth(),
+    yDay: yesterday.getDate(),
+  };
+}
+
+function matchesDateRecord(record, filter, customMonth, ref) {
+  if (filter === "all") return true;
+  if (!record.hasValidDate) return false;
 
   if (filter === "today") {
     return (
-      date.getFullYear() === now.getFullYear() &&
-      date.getMonth() === now.getMonth() &&
-      date.getDate() === now.getDate()
+      record.createdYear === ref.nowYear &&
+      record.createdMonth === ref.nowMonth &&
+      record.createdDay === ref.nowDay
     );
   }
   if (filter === "yesterday") {
-    const yesterday = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate() - 1,
-    );
     return (
-      date.getFullYear() === yesterday.getFullYear() &&
-      date.getMonth() === yesterday.getMonth() &&
-      date.getDate() === yesterday.getDate()
+      record.createdYear === ref.yYear &&
+      record.createdMonth === ref.yMonth &&
+      record.createdDay === ref.yDay
     );
   }
   if (filter === "thisMonth") {
     return (
-      date.getFullYear() === now.getFullYear() &&
-      date.getMonth() === now.getMonth()
+      record.createdYear === ref.nowYear && record.createdMonth === ref.nowMonth
     );
   }
-  if (filter === "thisYear") return date.getFullYear() === now.getFullYear();
+  if (filter === "thisYear") return record.createdYear === ref.nowYear;
   if (filter === "customMonth") {
     const [year, month] = (customMonth || "").split("-").map(Number);
     return (
       Boolean(year && month) &&
-      date.getFullYear() === year &&
-      date.getMonth() === month - 1
+      record.createdYear === year &&
+      record.createdMonth === month - 1
     );
   }
   return true;
@@ -159,6 +193,23 @@ function prettyLabel(value) {
 const JOBS_PER_PAGE = 10;
 const BACKGROUND_PAGE_SIZE = 100;
 const BACKGROUND_CONCURRENCY = 3;
+const MEMORY_CACHE_TTL = 2 * 60 * 1000;
+const STALE_REVALIDATE_MS = 30 * 1000;
+const SESSION_CACHE_KEY = "pineverse_all_jobs_v1";
+const SESSION_CACHE_MAX_ITEMS = 1200;
+const SESSION_CACHE_MAX_CHARS = 1_500_000;
+const BIDS_MODAL_CACHE_TTL = 60 * 1000;
+
+let jobsMemoryCache = null;
+let modalBidsCache = null;
+
+function getAuthTokenKey() {
+  try {
+    return localStorage.getItem("token") || "";
+  } catch {
+    return "";
+  }
+}
 
 function getBidCount(job) {
   const raw = job.bidCount ?? job.bid_count;
@@ -176,43 +227,201 @@ const norm = (value) =>
     .trim()
     .toLowerCase();
 
-function matchesCity(job, filter) {
-  const q = norm(filter);
-  if (!q) return true;
-  return [job.pickup, job.drop].some((place) => {
-    if (!place) return false;
-    const city = norm(place.city);
-    // If the API has no structured city, use the provided location text.
-    return city ? city.includes(q) : norm(place.location).includes(q);
-  });
+function prepareJobRecord(job, fallbackIndex = 0) {
+  const rawId = job._id ?? job.id ?? job.jobId ?? job.jobName;
+  const dedupKey =
+    rawId == null || rawId === ""
+      ? `unknown:${fallbackIndex}`
+      : `job:${String(rawId)}`;
+
+  const createdRaw = job.createdAt || job.created_at;
+  const createdDate = createdRaw ? new Date(createdRaw) : null;
+  const hasValidDate = Boolean(
+    createdDate && !Number.isNaN(createdDate.getTime()),
+  );
+  const createdAtMs = hasValidDate ? createdDate.getTime() : 0;
+
+  const customerName = String(job.name || job.customerName || "Customer").trim();
+  const initials = customerName
+    .split(/\s+/)
+    .map((word) => word[0])
+    .join("")
+    .slice(0, 2)
+    .toUpperCase();
+
+  const pickupCityNorm = norm(job.pickup?.city);
+  const pickupLocNorm = norm(job.pickup?.location);
+  const dropCityNorm = norm(job.drop?.city);
+  const dropLocNorm = norm(job.drop?.location);
+  const cityNames = [job.pickup?.city, job.drop?.city]
+    .map((city) => String(city ?? "").trim())
+    .filter(Boolean);
+
+  const searchText = [
+    job.name,
+    job.customerName,
+    job.jobName,
+    job._id,
+    job.pickup?.city,
+    job.drop?.city,
+    job.pickup?.state,
+    job.drop?.state,
+    job.pickup?.location,
+    job.drop?.location,
+  ]
+    .map(norm)
+    .filter(Boolean)
+    .join(" ");
+
+  return {
+    job,
+    dedupKey,
+    rowKey: String(
+      job._id ?? job.id ?? job.jobId ?? job.jobName ?? dedupKey,
+    ),
+    createdAtMs,
+    hasValidDate,
+    createdYear: hasValidDate ? createdDate.getFullYear() : 0,
+    createdMonth: hasValidDate ? createdDate.getMonth() : 0,
+    createdDay: hasValidDate ? createdDate.getDate() : 0,
+    createdDateText: fmt(createdRaw),
+    packingDateText: job.jobDetails?.dateOfPacking
+      ? fmt(job.jobDetails.dateOfPacking)
+      : null,
+    customerName,
+    jobName: job.jobName ? String(job.jobName).trim() : "",
+    initials: initials || "C",
+    moveType: getMoveType(job),
+    services: getServiceLabels(job),
+    bidCount: getBidCount(job),
+    rawStatus: job.jobDetails?.status,
+    statusLabel: job.jobDetails?.status || "Job Posted",
+    pickupLabel:
+      job.pickup?.city ||
+      job.pickup?.location ||
+      job.pickup?.addressLine1 ||
+      "Pickup not provided",
+    dropLabel:
+      job.drop?.city ||
+      job.drop?.location ||
+      job.drop?.addressLine1 ||
+      "Drop location not provided",
+    pickupCityNorm,
+    pickupLocNorm,
+    dropCityNorm,
+    dropLocNorm,
+    cityNames,
+    searchText,
+  };
 }
 
-function cityOptionsFrom(jobs) {
+function matchesCityRecord(record, cityNorm) {
+  if (!cityNorm) return true;
+  const matchPickup = record.pickupCityNorm
+    ? record.pickupCityNorm.includes(cityNorm)
+    : record.pickupLocNorm.includes(cityNorm);
+  const matchDrop = record.dropCityNorm
+    ? record.dropCityNorm.includes(cityNorm)
+    : record.dropLocNorm.includes(cityNorm);
+  return matchPickup || matchDrop;
+}
+
+function cityOptionsFromRecords(records) {
   const cities = new Map();
-  jobs.forEach((job) => {
-    [job.pickup?.city, job.drop?.city].forEach((city) => {
-      const name = String(city ?? "").trim();
-      if (name && !cities.has(norm(name))) cities.set(norm(name), name);
-    });
-  });
+  for (const record of records) {
+    for (const name of record.cityNames) {
+      const key = norm(name);
+      if (key && !cities.has(key)) cities.set(key, name);
+    }
+  }
   return [...cities.values()].sort((a, b) => a.localeCompare(b, "en-IN"));
 }
 
-function mergeJobPages(previous, next) {
+function mergeJobRecords(previous, next) {
   const map = new Map();
-  let anonymous = 0;
-  for (const job of [...previous, ...next]) {
-    if (!job || typeof job !== "object" || Array.isArray(job)) continue;
-    const id = job._id ?? job.id ?? job.jobId ?? job.jobName;
-    const key =
-      id == null || id === "" ? `unknown:${anonymous++}` : `job:${String(id)}`;
-    map.set(key, job);
+  for (const record of previous) {
+    map.set(record.dedupKey, record);
   }
-  return [...map.values()].sort((a, b) => {
-    const at = new Date(a.createdAt || a.created_at || 0).getTime();
-    const bt = new Date(b.createdAt || b.created_at || 0).getTime();
-    return (Number.isFinite(bt) ? bt : 0) - (Number.isFinite(at) ? at : 0);
-  });
+  for (const record of next) {
+    map.set(record.dedupKey, record);
+  }
+  return [...map.values()].sort((a, b) => b.createdAtMs - a.createdAtMs);
+}
+
+function readJobsCache() {
+  const tokenKey = getAuthTokenKey();
+  const now = Date.now();
+  if (
+    jobsMemoryCache &&
+    jobsMemoryCache.tokenKey === tokenKey &&
+    now - jobsMemoryCache.ts <= MEMORY_CACHE_TTL
+  ) {
+    return {
+      records: jobsMemoryCache.records,
+      serverTotal: jobsMemoryCache.serverTotal,
+      shouldRevalidate: now - jobsMemoryCache.ts > STALE_REVALIDATE_MS,
+    };
+  }
+  try {
+    const raw = sessionStorage.getItem(SESSION_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      !parsed ||
+      parsed.tokenKey !== tokenKey ||
+      !Array.isArray(parsed.rawJobs) ||
+      typeof parsed.ts !== "number" ||
+      !Number.isFinite(parsed.ts) ||
+      now < parsed.ts ||
+      now - parsed.ts > MEMORY_CACHE_TTL
+    ) {
+      return null;
+    }
+    const records = mergeJobRecords(
+      [],
+      parsed.rawJobs
+        .filter((job) => job && typeof job === "object" && !Array.isArray(job))
+        .map((job, index) => prepareJobRecord(job, index)),
+    );
+    jobsMemoryCache = {
+      tokenKey,
+      ts: parsed.ts,
+      records,
+      serverTotal: parsed.serverTotal ?? null,
+    };
+    return {
+      records,
+      serverTotal: parsed.serverTotal ?? null,
+      shouldRevalidate: true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeJobsCache(records, serverTotal = null) {
+  const tokenKey = getAuthTokenKey();
+  const ts = Date.now();
+  jobsMemoryCache = {
+    tokenKey,
+    ts,
+    records,
+    serverTotal,
+  };
+  if (records.length === 0 || records.length > SESSION_CACHE_MAX_ITEMS) return;
+  try {
+    const payload = JSON.stringify({
+      tokenKey,
+      ts,
+      serverTotal,
+      rawJobs: records.map((record) => record.job),
+    });
+    if (payload.length <= SESSION_CACHE_MAX_CHARS) {
+      sessionStorage.setItem(SESSION_CACHE_KEY, payload);
+    }
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
 }
 
 function pageCountFrom(result, limit) {
@@ -225,47 +434,66 @@ function pageCountFrom(result, limit) {
     return Math.max(1, Math.ceil(pageCount));
   }
   const total = Number(result.total ?? result.totalJobs ?? result.totalCount);
-  return Number.isFinite(total) && total >= 0
+  return Number.isFinite(total) && total >= 0 && limit > 0
     ? Math.max(1, Math.ceil(total / limit))
     : 1;
 }
 
-function matchesJobFilters(job, search, cityFilter, bidFilter, activeFilter) {
-  const q = norm(search);
-  const fields = [
-    job.name,
-    job.customerName,
-    job.jobName,
-    job._id,
-    job.pickup?.city,
-    job.drop?.city,
-    job.pickup?.state,
-    job.drop?.state,
-    job.pickup?.location,
-    job.drop?.location,
-  ];
-  if (q && !fields.some((value) => norm(value).includes(q))) return false;
-  if (!matchesCity(job, cityFilter)) return false;
-  if (bidFilter === "withBids" && getBidCount(job) === 0) return false;
-  if (bidFilter === "withoutBids" && getBidCount(job) > 0) return false;
-  if (activeFilter === "all") return true;
-  if (["Intercity", "Within City", "Within Complex"].includes(activeFilter)) {
-    return getMoveType(job) === activeFilter;
+function getPaginationItems(currentPage, totalPages) {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, index) => index + 1);
   }
-  return job.jobDetails?.status === activeFilter;
+  if (currentPage <= 3) {
+    return [1, 2, 3, 4, "ellipsis-right", totalPages];
+  }
+  if (currentPage >= totalPages - 2) {
+    return [
+      1,
+      "ellipsis-left",
+      totalPages - 3,
+      totalPages - 2,
+      totalPages - 1,
+      totalPages,
+    ];
+  }
+  return [
+    1,
+    "ellipsis-left",
+    currentPage - 1,
+    currentPage,
+    currentPage + 1,
+    "ellipsis-right",
+    totalPages,
+  ];
 }
 
-function matchesStat(job, activeStat) {
+function matchesJobRecordFilters(
+  record,
+  searchNorm,
+  cityNorm,
+  bidFilter,
+  activeFilter,
+) {
+  if (searchNorm && !record.searchText.includes(searchNorm)) return false;
+  if (!matchesCityRecord(record, cityNorm)) return false;
+  if (bidFilter === "withBids" && record.bidCount === 0) return false;
+  if (bidFilter === "withoutBids" && record.bidCount > 0) return false;
+  if (activeFilter === "all") return true;
+  if (["Intercity", "Within City", "Within Complex"].includes(activeFilter)) {
+    return record.moveType === activeFilter;
+  }
+  return record.rawStatus === activeFilter;
+}
+
+function matchesStatRecord(record, activeStat) {
   if (activeStat === "all") return true;
-  if (activeStat === "withBids") return getBidCount(job) > 0;
-  if (activeStat === "inProgress")
-    return job.jobDetails?.status === "In Progress";
-  if (activeStat === "posted") return job.jobDetails?.status === "Job Posted";
-  const moveType = getMoveType(job);
+  if (activeStat === "withBids") return record.bidCount > 0;
+  if (activeStat === "inProgress") return record.rawStatus === "In Progress";
+  if (activeStat === "posted") return record.rawStatus === "Job Posted";
   return (
-    (activeStat === "intercity" && moveType === "Intercity") ||
-    (activeStat === "withinCity" && moveType === "Within City") ||
-    (activeStat === "withinComplex" && moveType === "Within Complex")
+    (activeStat === "intercity" && record.moveType === "Intercity") ||
+    (activeStat === "withinCity" && record.moveType === "Within City") ||
+    (activeStat === "withinComplex" && record.moveType === "Within Complex")
   );
 }
 
@@ -434,7 +662,7 @@ function formatQuote(value) {
   if (value === undefined || value === null || value === "") return null;
   const amount = Number(value);
   return Number.isFinite(amount)
-    ? `₹${amount.toLocaleString("en-IN")}`
+    ? `₹${INR_NUMBER_FORMATTER.format(amount)}`
     : String(value);
 }
 
@@ -636,14 +864,7 @@ function JobBidsSection({ bids, loading, error, fallback, colors }) {
           const date = timestamp ? new Date(timestamp) : null;
           const submitted =
             date && !Number.isNaN(date.getTime())
-              ? date.toLocaleString("en-IN", {
-                  timeZone: "Asia/Kolkata",
-                  day: "2-digit",
-                  month: "short",
-                  year: "numeric",
-                  hour: "2-digit",
-                  minute: "2-digit",
-                })
+              ? IST_DATETIME_FORMATTER.format(date)
               : null;
           return (
             <div
@@ -767,7 +988,7 @@ function JobBidsSection({ bids, loading, error, fallback, colors }) {
   );
 }
 
-function InventoryItem({ item, index }) {
+function InventoryItem({ item, index, colors }) {
   const title = item.title || `Item ${index + 1}`;
   const quantity = item.qty ?? 1;
   const subtitle =
@@ -783,15 +1004,14 @@ function InventoryItem({ item, index }) {
         gap: 12,
         padding: "12px 14px",
         borderRadius: 12,
-        background: "#f6f9f7",
-        border: "1px solid #d8e4de",
-        fontFamily: "Inter, Segoe UI, Arial, sans-serif",
+        background: colors.inputBg,
+        border: `1px solid ${colors.borderSubtle}`,
       }}
     >
       <div style={{ minWidth: 0 }}>
         <div
           style={{
-            color: "#17251f",
+            color: colors.textPrimary,
             fontSize: 13,
             fontWeight: 650,
             lineHeight: 1.4,
@@ -804,7 +1024,7 @@ function InventoryItem({ item, index }) {
           <div
             style={{
               marginTop: 3,
-              color: "#52645b",
+              color: colors.textMuted,
               fontSize: 11,
               lineHeight: 1.4,
             }}
@@ -820,8 +1040,9 @@ function InventoryItem({ item, index }) {
           padding: "5px 9px",
           textAlign: "center",
           borderRadius: 999,
-          background: "#dcefe5",
-          color: "#12613f",
+          background: colors.accentIconBg,
+          border: `1px solid ${colors.borderSubtle}`,
+          color: colors.accentPrimary,
           fontSize: 11,
           fontWeight: 750,
         }}
@@ -835,12 +1056,22 @@ function InventoryItem({ item, index }) {
 function JobDetailsModal({ job, onClose }) {
   const { colors } = useTheme();
   const [detailJob, setDetailJob] = useState(job);
-  const [detailLoading, setDetailLoading] = useState(true);
+  const [detailLoading, setDetailLoading] = useState(() => Boolean(job._id));
   const [detailError, setDetailError] = useState("");
-  const [remoteBids, setRemoteBids] = useState(null);
-  const [bidsLoading, setBidsLoading] = useState(true);
-  const [bidsError, setBidsError] = useState("");
   const selectedJobId = idText(job._id ?? job.jobId ?? job.id);
+  const [cachedModalBids] = useState(() => {
+    if (
+      modalBidsCache &&
+      Date.now() - modalBidsCache.ts <= BIDS_MODAL_CACHE_TTL &&
+      selectedJobId
+    ) {
+      return selectJobBids(modalBidsCache.records, selectedJobId);
+    }
+    return null;
+  });
+  const [remoteBids, setRemoteBids] = useState(cachedModalBids);
+  const [bidsLoading, setBidsLoading] = useState(() => !cachedModalBids);
+  const [bidsError, setBidsError] = useState("");
   const activeJob = detailJob;
   const details = activeJob.jobDetails || {};
   const service = activeJob.serviceDetails || {};
@@ -927,10 +1158,9 @@ function JobDetailsModal({ job, onClose }) {
   );
 
   useEffect(() => {
+    if (!job._id) return undefined;
     const controller = new AbortController();
     const loadJobDetails = async () => {
-      setDetailLoading(true);
-      setDetailError("");
       try {
         const url = `${BASE_URL2.replace(/\/$/, "")}/getLocation/${encodeURIComponent(job._id)}`;
         const response = await fetch(url, { signal: controller.signal });
@@ -964,18 +1194,15 @@ function JobDetailsModal({ job, onClose }) {
         if (!controller.signal.aborted) setDetailLoading(false);
       }
     };
-    if (job._id) loadJobDetails();
-    else setDetailLoading(false);
+    loadJobDetails();
     return () => controller.abort();
   }, [job._id]);
 
   // Load bidder identities only when this modal opens. Match the exact selected job ID.
   useEffect(() => {
+    if (cachedModalBids) return undefined;
     const controller = new AbortController();
     const { signal } = controller;
-    setRemoteBids(null);
-    setBidsError("");
-    setBidsLoading(true);
 
     const loadVendorBids = async () => {
       try {
@@ -990,6 +1217,7 @@ function JobDetailsModal({ job, onClose }) {
           ? result
           : (result?.bids ?? result?.data);
         if (!Array.isArray(records)) throw new Error("Invalid bids response");
+        modalBidsCache = { ts: Date.now(), records };
         if (!signal.aborted)
           setRemoteBids(selectJobBids(records, selectedJobId));
       } catch (error) {
@@ -1002,9 +1230,10 @@ function JobDetailsModal({ job, onClose }) {
 
     loadVendorBids();
     return () => controller.abort();
-  }, [selectedJobId]);
+  }, [selectedJobId, cachedModalBids]);
 
   useEffect(() => {
+    const previousFocus = document.activeElement;
     const handleKeyDown = (event) => {
       if (event.key === "Escape") onClose();
     };
@@ -1014,6 +1243,9 @@ function JobDetailsModal({ job, onClose }) {
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
       document.body.style.overflow = previousOverflow;
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) {
+        previousFocus.focus();
+      }
     };
   }, [onClose]);
 
@@ -1321,6 +1553,7 @@ function JobDetailsModal({ job, onClose }) {
                     key={item._id || `${item.title}-${index}`}
                     item={item}
                     index={index}
+                    colors={colors}
                   />
                 ))}
               </div>
@@ -1359,211 +1592,303 @@ function JobDetailsModal({ job, onClose }) {
   );
 }
 
-const JobCard = memo(function JobCard({ job, index }) {
+const JobCard = memo(function JobCard({ record, index, onOpen }) {
   const { colors } = useTheme();
-  const [isOpen, setIsOpen] = useState(false);
-  const closeDetails = useCallback(() => setIsOpen(false), []);
-  const initials = (job.name || "Customer")
-    .split(/\s+/)
-    .map((word) => word[0])
-    .join("")
-    .slice(0, 2)
-    .toUpperCase();
-  const services = getServiceLabels(job);
-  const pickup =
-    job.pickup?.city ||
-    job.pickup?.location ||
-    job.pickup?.addressLine1 ||
-    "Pickup not provided";
-  const drop =
-    job.drop?.city ||
-    job.drop?.location ||
-    job.drop?.addressLine1 ||
-    "Drop location not provided";
+  const [imgFailed, setImgFailed] = useState(false);
+  const { job } = record;
+  const hasBids = record.bidCount > 0;
 
   return (
-    <>
-      <article
-        role="button"
-        tabIndex={0}
-        onClick={() => setIsOpen(true)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            setIsOpen(true);
-          }
-        }}
+    <article
+      role="button"
+      tabIndex={0}
+      onClick={() => onOpen(job)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onOpen(job);
+        }
+      }}
+      style={{
+        background: colors.cardBg,
+        border: `1px solid ${colors.borderMid}`,
+        borderRadius: 16,
+        overflow: "hidden",
+        cursor: "pointer",
+        transition: "border-color .2s, box-shadow .2s, transform .2s",
+        boxShadow: "0 4px 18px rgba(0,0,0,.05)",
+        animation: "fadeUp .28s ease both",
+        animationDelay: `${Math.min(index, 9) * 28}ms`,
+      }}
+      onMouseEnter={(event) => {
+        event.currentTarget.style.borderColor = colors.borderHover;
+        event.currentTarget.style.transform = "translateY(-1px)";
+      }}
+      onMouseLeave={(event) => {
+        event.currentTarget.style.borderColor = colors.borderMid;
+        event.currentTarget.style.transform = "none";
+      }}
+    >
+      <div
         style={{
-          background: colors.cardBg,
-          border: `1px solid ${colors.borderMid}`,
-          borderRadius: 16,
-          overflow: "hidden",
-          cursor: "pointer",
-          transition: "border-color .2s, box-shadow .2s, transform .2s",
-          boxShadow: "0 4px 18px rgba(0,0,0,.05)",
-          animation: "fadeUp .3s ease both",
-          animationDelay: `${index * 35}ms`,
+          height: 3,
+          background: `linear-gradient(90deg, ${colors.accentPrimary}, ${colors.accentQuaternary}, transparent)`,
         }}
-        onMouseEnter={(event) => {
-          event.currentTarget.style.borderColor = colors.borderHover;
-          event.currentTarget.style.transform = "translateY(-1px)";
-        }}
-        onMouseLeave={(event) => {
-          event.currentTarget.style.borderColor = colors.borderMid;
-          event.currentTarget.style.transform = "none";
+      />
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 14,
+          padding: "16px 18px",
         }}
       >
-        <div
-          style={{
-            height: 3,
-            background: `linear-gradient(90deg, ${colors.accentPrimary}, ${colors.accentQuaternary}, transparent)`,
-          }}
-        />
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 13,
-            padding: "16px 18px",
-          }}
-        >
-          {job.image ? (
-            <img
-              src={job.image}
-              alt=""
-              loading="lazy"
-              decoding="async"
-              style={{
-                width: 44,
-                height: 44,
-                flexShrink: 0,
-                borderRadius: "50%",
-                objectFit: "cover",
-                border: `1px solid ${colors.borderAvatar}`,
-              }}
-              onError={(event) => {
-                event.currentTarget.style.display = "none";
-              }}
-            />
-          ) : (
-            <div
-              style={{
-                width: 44,
-                height: 44,
-                flexShrink: 0,
-                display: "grid",
-                placeItems: "center",
-                borderRadius: "50%",
-                background: colors.avatarBg,
-                border: `1px solid ${colors.borderAvatar}`,
-                color: colors.avatarColor,
-                fontSize: 13,
-                fontWeight: 800,
-              }}
-            >
-              {initials}
-            </div>
-          )}
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                flexWrap: "wrap",
-              }}
-            >
-              <span
-                style={{
-                  color: colors.textPrimary,
-                  fontSize: 15,
-                  fontWeight: 750,
-                }}
-              >
-                {job.name || "Customer"}
-              </span>
-              <StatusBadge status={job.jobDetails?.status} />
-              <MoveBadge moveType={getMoveType(job)} />
-            </div>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: "5px 14px",
-                marginTop: 7,
-                color: colors.textMuted,
-                fontSize: 12,
-              }}
-            >
-              <span>
-                <MapPin
-                  size={12}
-                  style={{ verticalAlign: -2, marginRight: 4 }}
-                />
-                {pickup} → {drop}
-              </span>
-              <span>
-                <Calendar
-                  size={12}
-                  style={{ verticalAlign: -2, marginRight: 4 }}
-                />
-                {fmt(job.createdAt)}
-              </span>
-            </div>
-            <div
-              style={{
-                display: "flex",
-                gap: 6,
-                flexWrap: "wrap",
-                marginTop: 9,
-              }}
-            >
-              {(services.length ? services : ["Moving service"]).map(
-                (service) => (
-                  <span
-                    key={service}
-                    style={{
-                      padding: "3px 9px",
-                      borderRadius: 20,
-                      background: colors.accentIconBg,
-                      border: `1px solid ${colors.borderSubtle}`,
-                      color: colors.textSecondary,
-                      fontSize: 10,
-                    }}
-                  >
-                    {service}
-                  </span>
-                ),
-              )}
-            </div>
-          </div>
+        {job.image && !imgFailed ? (
+          <img
+            src={job.image}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            style={{
+              width: 46,
+              height: 46,
+              flexShrink: 0,
+              borderRadius: "50%",
+              objectFit: "cover",
+              border: `1.5px solid ${colors.borderAvatar}`,
+            }}
+            onError={() => setImgFailed(true)}
+          />
+        ) : (
           <div
             style={{
+              width: 46,
+              height: 46,
               flexShrink: 0,
-              textAlign: "right",
-              color: colors.accentPrimary,
+              display: "grid",
+              placeItems: "center",
+              borderRadius: "50%",
+              background: colors.avatarBg,
+              border: `1.5px solid ${colors.borderAvatar}`,
+              color: colors.avatarColor,
+              fontSize: 13,
+              fontWeight: 800,
             }}
           >
-            <div style={{ fontSize: 17, fontWeight: 800 }}>
-              {getBidCount(job)}
-            </div>
-            <div style={{ color: colors.textFaint, fontSize: 10 }}>bids</div>
-            <div
-              style={{ marginTop: 5, color: colors.textMuted, fontSize: 10 }}
+            {record.initials}
+          </div>
+        )}
+
+        <div style={{ flex: "1 1 280px", minWidth: 0 }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              flexWrap: "wrap",
+            }}
+          >
+            <span
+              style={{
+                color: colors.textPrimary,
+                fontSize: 15,
+                fontWeight: 750,
+              }}
             >
-              View details →
+              {record.customerName}
+            </span>
+            {record.jobName && (
+              <span
+                style={{
+                  padding: "3px 8px",
+                  borderRadius: 8,
+                  background: colors.inputBg,
+                  border: `1px solid ${colors.borderSubtle}`,
+                  color: colors.textMuted,
+                  fontSize: 10,
+                  fontFamily: "monospace",
+                  fontWeight: 600,
+                }}
+              >
+                {record.jobName}
+              </span>
+            )}
+            <StatusBadge status={record.rawStatus} />
+            <MoveBadge moveType={record.moveType} />
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 8,
+              marginTop: 10,
+              padding: "8px 11px",
+              borderRadius: 10,
+              background: colors.inputBg,
+              border: `1px solid ${colors.borderSubtle}`,
+              fontSize: 12,
+            }}
+          >
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                color: colors.textPrimary,
+                fontWeight: 600,
+                minWidth: 0,
+              }}
+            >
+              <MapPin
+                size={13}
+                color={colors.accentPrimary}
+                style={{ flexShrink: 0 }}
+              />
+              <span>{record.pickupLabel}</span>
+            </span>
+            <ArrowRight
+              size={13}
+              color={colors.textMuted}
+              style={{ flexShrink: 0 }}
+            />
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                color: colors.textSecondary,
+                fontWeight: 600,
+                minWidth: 0,
+              }}
+            >
+              <span>{record.dropLabel}</span>
+            </span>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: "6px 12px",
+              marginTop: 10,
+            }}
+          >
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                color: colors.textMuted,
+                fontSize: 11,
+              }}
+            >
+              <Calendar size={12} />
+              Posted: {record.createdDateText}
+            </span>
+            {record.packingDateText && (
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  color: colors.textMuted,
+                  fontSize: 11,
+                }}
+              >
+                <Truck size={12} />
+                Packing: {record.packingDateText}
+              </span>
+            )}
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {(record.services.length
+                ? record.services
+                : ["Moving service"]
+              ).map((service) => (
+                <span
+                  key={service}
+                  style={{
+                    padding: "3px 9px",
+                    borderRadius: 20,
+                    background: colors.accentIconBg,
+                    border: `1px solid ${colors.borderSubtle}`,
+                    color: colors.textSecondary,
+                    fontSize: 10,
+                    fontWeight: 600,
+                  }}
+                >
+                  {service}
+                </span>
+              ))}
             </div>
           </div>
         </div>
-      </article>
-      {isOpen && <JobDetailsModal job={job} onClose={closeDetails} />}
-    </>
+
+        <div
+          style={{
+            flexShrink: 0,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "flex-end",
+            gap: 8,
+            marginLeft: "auto",
+          }}
+        >
+          <div
+            style={{
+              padding: "6px 12px",
+              borderRadius: 10,
+              background: hasBids ? colors.accentIconBg : colors.inputBg,
+              border: `1px solid ${hasBids ? colors.borderInput : colors.borderSubtle}`,
+              textAlign: "center",
+              minWidth: 68,
+            }}
+          >
+            <div
+              style={{
+                fontSize: 17,
+                fontWeight: 800,
+                color: hasBids ? colors.accentPrimary : colors.textMuted,
+                lineHeight: 1.1,
+              }}
+            >
+              {record.bidCount}
+            </div>
+            <div style={{ color: colors.textFaint, fontSize: 10, marginTop: 2 }}>
+              {record.bidCount === 1 ? "bid" : "bids"}
+            </div>
+          </div>
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 5,
+              padding: "6px 10px",
+              borderRadius: 8,
+              background: colors.accentIconBg,
+              border: `1px solid ${colors.borderInput}`,
+              color: colors.accentPrimary,
+              fontSize: 11,
+              fontWeight: 700,
+            }}
+          >
+            <Eye size={12} /> View details
+          </span>
+        </div>
+      </div>
+    </article>
   );
 });
 
 // ── Summary Bar ───────────────────────────────────────────────────────────────
-function SummaryBar({ jobs, activeStat, onSelect }) {
+const SummaryBar = memo(function SummaryBar({
+  records,
+  activeStat,
+  onSelect,
+}) {
   const { colors } = useTheme();
   const {
     total,
@@ -1575,7 +1900,7 @@ function SummaryBar({ jobs, activeStat, onSelect }) {
     withinComplex,
   } = useMemo(() => {
     const stats = {
-      total: jobs.length,
+      total: records.length,
       inProgress: 0,
       posted: 0,
       totalBids: 0,
@@ -1583,17 +1908,16 @@ function SummaryBar({ jobs, activeStat, onSelect }) {
       withinCity: 0,
       withinComplex: 0,
     };
-    for (const job of jobs) {
-      if (job.jobDetails?.status === "In Progress") stats.inProgress++;
-      if (job.jobDetails?.status === "Job Posted") stats.posted++;
-      stats.totalBids += getBidCount(job);
-      const moveType = getMoveType(job);
-      if (moveType === "Intercity") stats.intercity++;
-      if (moveType === "Within City") stats.withinCity++;
-      if (moveType === "Within Complex") stats.withinComplex++;
+    for (const record of records) {
+      if (record.rawStatus === "In Progress") stats.inProgress++;
+      if (record.rawStatus === "Job Posted") stats.posted++;
+      stats.totalBids += record.bidCount;
+      if (record.moveType === "Intercity") stats.intercity++;
+      if (record.moveType === "Within City") stats.withinCity++;
+      if (record.moveType === "Within Complex") stats.withinComplex++;
     }
     return stats;
-  }, [jobs]);
+  }, [records]);
 
   const cells = [
     {
@@ -1601,42 +1925,49 @@ function SummaryBar({ jobs, activeStat, onSelect }) {
       label: "Total Jobs",
       value: total,
       color: colors.accentPrimary,
+      Icon: Briefcase,
     },
     {
       key: "inProgress",
       label: "In Progress",
       value: inProgress,
       color: colors.accentQuaternary,
+      Icon: Clock,
     },
     {
       key: "posted",
       label: "Job Posted",
       value: posted,
       color: colors.accentSecondary,
+      Icon: CheckCircle2,
     },
     {
       key: "withBids",
       label: "Total Bids",
       value: totalBids,
       color: colors.chipPaidColor,
+      Icon: Gavel,
     },
     {
       key: "intercity",
       label: "Intercity",
       value: intercity,
       color: colors.accentSecondary,
+      Icon: Truck,
     },
     {
       key: "withinCity",
       label: "Within City",
       value: withinCity,
       color: colors.accentPrimary,
+      Icon: MapPin,
     },
     {
       key: "withinComplex",
       label: "Within Complex",
       value: withinComplex,
       color: colors.accentQuaternary,
+      Icon: Building2,
     },
   ];
 
@@ -1644,18 +1975,19 @@ function SummaryBar({ jobs, activeStat, onSelect }) {
     <div
       style={{
         display: "grid",
-        gridTemplateColumns: "repeat(auto-fit,minmax(120px,1fr))",
+        gridTemplateColumns: "repeat(auto-fit,minmax(130px,1fr))",
         gap: 10,
         marginBottom: 16,
       }}
     >
-      {cells.map(({ key, label, value, color }) => {
+      {cells.map(({ key, label, value, color, Icon }) => {
         const selected = activeStat === key;
         return (
           <button
             type="button"
             key={key}
             aria-pressed={selected}
+            title={`Filter by ${label}`}
             onClick={() => onSelect(key)}
             style={{
               appearance: "none",
@@ -1664,7 +1996,7 @@ function SummaryBar({ jobs, activeStat, onSelect }) {
               background: selected ? colors.accentIconBg : colors.cardBg,
               border: `1px solid ${selected ? color : colors.borderMid}`,
               borderRadius: 14,
-              padding: "14px 16px",
+              padding: "13px 15px",
               transition:
                 "background 0.2s ease, border-color 0.2s ease, transform 0.2s ease",
               boxShadow: selected ? `0 0 0 2px ${color}20` : "none",
@@ -1676,17 +2008,28 @@ function SummaryBar({ jobs, activeStat, onSelect }) {
               event.currentTarget.style.transform = "none";
             }}
           >
-            <p
+            <div
               style={{
-                fontSize: 22,
-                fontWeight: 800,
-                color,
-                letterSpacing: "-0.5px",
-                margin: 0,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
               }}
             >
-              {value}
-            </p>
+              <p
+                style={{
+                  fontSize: 22,
+                  fontWeight: 800,
+                  color,
+                  letterSpacing: "-0.5px",
+                  margin: 0,
+                  fontVariantNumeric: "tabular-nums",
+                }}
+              >
+                {value}
+              </p>
+              <Icon size={15} color={color} style={{ opacity: 0.85 }} />
+            </div>
             <p
               style={{
                 fontSize: 10,
@@ -1695,7 +2038,7 @@ function SummaryBar({ jobs, activeStat, onSelect }) {
                 color: colors.textFaint,
                 textTransform: "uppercase",
                 letterSpacing: "0.06em",
-                margin: "4px 0 0",
+                margin: "6px 0 0",
               }}
             >
               {label}
@@ -1705,14 +2048,179 @@ function SummaryBar({ jobs, activeStat, onSelect }) {
       })}
     </div>
   );
+});
+
+async function fetchJobsPage(pageNumber, limit, signal) {
+  const endpoint = `${BASE_URL2.replace(/\/$/, "")}/getLocations`;
+  const response = await fetch(
+    `${endpoint}?page=${pageNumber}&limit=${limit}`,
+    { signal },
+  );
+  const result = await response.json();
+  if (!response.ok || result?.success === false) {
+    throw new Error(
+      result?.message || `Could not load jobs (HTTP ${response.status}).`,
+    );
+  }
+  if (!Array.isArray(result?.data)) {
+    throw new Error("The jobs API returned an invalid data list.");
+  }
+  return result;
+}
+
+async function loadAllJobsProgressive({
+  signal,
+  silent = false,
+  isCurrent,
+  onState,
+}) {
+  let initialLoaded = false;
+  try {
+    // Show the first 10 jobs immediately instead of waiting for every page.
+    const firstPage = await fetchJobsPage(1, JOBS_PER_PAGE, signal);
+    if (!isCurrent()) return;
+
+    let loadedRecords = mergeJobRecords(
+      [],
+      firstPage.data
+        .filter((job) => job && typeof job === "object" && !Array.isArray(job))
+        .map((job, index) => prepareJobRecord(job, index)),
+    );
+    const knownTotal = Number(
+      firstPage.total ?? firstPage.totalJobs ?? firstPage.totalCount,
+    );
+    const initialTotal = Number.isFinite(knownTotal) ? knownTotal : null;
+    const hasMore =
+      firstPage.data.length <= JOBS_PER_PAGE &&
+      pageCountFrom(firstPage, JOBS_PER_PAGE) > 1;
+
+    if (!hasMore) {
+      const finalTotal = initialTotal ?? loadedRecords.length;
+      writeJobsCache(loadedRecords, finalTotal);
+      onState({
+        jobs: loadedRecords,
+        serverTotal: finalTotal,
+        loading: false,
+        refreshing: false,
+        loadingMore: false,
+        error: null,
+      });
+      return;
+    }
+
+    initialLoaded = true;
+    onState({
+      ...(initialTotal !== null ? { serverTotal: initialTotal } : {}),
+      ...(!silent
+        ? {
+            jobs: loadedRecords,
+            page: 1,
+            loading: false,
+            refreshing: false,
+          }
+        : {}),
+      loadingMore: true,
+      error: null,
+    });
+
+    // Start at page 1 with the larger page size to avoid skipping jobs 11-100.
+    const bulkFirst = await fetchJobsPage(1, BACKGROUND_PAGE_SIZE, signal);
+    if (!isCurrent()) return;
+
+    const bulkFirstRecords = mergeJobRecords(
+      [],
+      bulkFirst.data
+        .filter((job) => job && typeof job === "object" && !Array.isArray(job))
+        .map((job, index) => prepareJobRecord(job, index)),
+    );
+    loadedRecords =
+      bulkFirstRecords.length >= loadedRecords.length
+        ? bulkFirstRecords
+        : mergeJobRecords(loadedRecords, bulkFirstRecords);
+
+    const bulkTotalRaw = Number(
+      bulkFirst.total ?? bulkFirst.totalJobs ?? bulkFirst.totalCount,
+    );
+    const bulkKnownTotal = Number.isFinite(bulkTotalRaw)
+      ? bulkTotalRaw
+      : initialTotal;
+    onState({
+      ...(!silent ? { jobs: loadedRecords } : {}),
+      ...(bulkKnownTotal !== null ? { serverTotal: bulkKnownTotal } : {}),
+    });
+
+    const effectiveLimit = Math.max(
+      1,
+      Number(bulkFirst.limit) || bulkFirst.data.length || BACKGROUND_PAGE_SIZE,
+    );
+    const bulkPageCount = pageCountFrom(bulkFirst, effectiveLimit);
+
+    for (
+      let start = 2;
+      start <= bulkPageCount;
+      start += BACKGROUND_CONCURRENCY
+    ) {
+      const end = Math.min(start + BACKGROUND_CONCURRENCY - 1, bulkPageCount);
+      const pages = await Promise.all(
+        Array.from({ length: end - start + 1 }, (_, index) =>
+          fetchJobsPage(start + index, BACKGROUND_PAGE_SIZE, signal),
+        ),
+      );
+      if (!isCurrent()) return;
+
+      const batchRecords = [];
+      let runningOffset = loadedRecords.length;
+      for (const pageResult of pages) {
+        for (const job of pageResult.data) {
+          if (job && typeof job === "object" && !Array.isArray(job)) {
+            batchRecords.push(prepareJobRecord(job, runningOffset++));
+          }
+        }
+      }
+      if (batchRecords.length === 0) break;
+      loadedRecords = mergeJobRecords(loadedRecords, batchRecords);
+      if (!silent) onState({ jobs: loadedRecords });
+    }
+
+    if (!isCurrent()) return;
+    const finalTotal =
+      bulkKnownTotal !== null
+        ? Math.max(bulkKnownTotal, loadedRecords.length)
+        : loadedRecords.length;
+    writeJobsCache(loadedRecords, finalTotal);
+    onState({
+      ...(silent ? { jobs: loadedRecords } : {}),
+      serverTotal: finalTotal,
+    });
+  } catch (e) {
+    if (isCurrent() && e?.name !== "AbortError") {
+      onState({
+        error:
+          initialLoaded && !silent
+            ? `Some additional jobs could not be loaded. Showing available jobs. ${e.message || ""}`
+            : e.message || "Could not load jobs.",
+      });
+    }
+  } finally {
+    if (isCurrent()) {
+      onState({
+        loading: false,
+        refreshing: false,
+        loadingMore: false,
+      });
+    }
+  }
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 export default function JobsScreen() {
   const { colors, isDark } = useTheme();
-  const [jobs, setJobs] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
+  const [initialSnapshot] = useState(() => readJobsCache());
+  const [jobs, setJobs] = useState(() => initialSnapshot?.records ?? []);
+  const [loading, setLoading] = useState(() => !initialSnapshot);
+  const [refreshing, setRefreshing] = useState(() =>
+    Boolean(initialSnapshot?.shouldRevalidate),
+  );
   const [error, setError] = useState(null);
   const [search, setSearch] = useState("");
   const [activeFilter, setActiveFilter] = useState("all");
@@ -1723,173 +2231,127 @@ export default function JobsScreen() {
   const [bidFilter, setBidFilter] = useState("withBids");
   const [page, setPage] = useState(1);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [serverTotal, setServerTotal] = useState(null);
+  const [serverTotal, setServerTotal] = useState(
+    () => initialSnapshot?.serverTotal ?? null,
+  );
+  const [selectedJob, setSelectedJob] = useState(null);
   const requestRef = useRef(null);
+  const listTopRef = useRef(null);
+  const deferredSearch = useDeferredValue(search);
+  const deferredCity = useDeferredValue(cityFilter);
 
-  const loadJobs = useCallback(async (silent = false) => {
-    requestRef.current?.abort();
-    const controller = new AbortController();
-    requestRef.current = controller;
-    const signal = controller.signal;
-    const isCurrent = () =>
-      !signal.aborted && requestRef.current === controller;
-
-    setLoading(!silent);
-    setRefreshing(silent);
-    setLoadingMore(false);
-    setError(null);
-
-    const endpoint = `${BASE_URL2.replace(/\/$/, "")}/getLocations`;
-    const fetchPage = async (pageNumber, limit) => {
-      const response = await fetch(
-        `${endpoint}?page=${pageNumber}&limit=${limit}`,
-        { signal },
-      );
-      const result = await response.json();
-      if (!response.ok || result?.success === false) {
-        throw new Error(
-          result?.message || `Could not load jobs (HTTP ${response.status}).`,
-        );
-      }
-      if (!Array.isArray(result?.data)) {
-        throw new Error("The jobs API returned an invalid data list.");
-      }
-      return result;
-    };
-
-    let initialLoaded = false;
-    try {
-      // Show the first API page immediately instead of waiting for every page.
-      const firstPage = await fetchPage(1, JOBS_PER_PAGE);
-      if (!isCurrent()) return;
-
-      let loadedJobs = mergeJobPages([], firstPage.data);
-      const knownTotal = Number(
-        firstPage.total ?? firstPage.totalJobs ?? firstPage.totalCount,
-      );
-      setServerTotal(Number.isFinite(knownTotal) ? knownTotal : null);
-
-      const hasMore = pageCountFrom(firstPage, JOBS_PER_PAGE) > 1;
-      setJobs(loadedJobs);
-      setPage(1);
-      setLoadingMore(hasMore);
-      setLoading(false);
-      setRefreshing(false);
-      initialLoaded = true;
-
-      // The current backend has no city/bid filter parameters.
-      // Load the remaining pages in the background, using larger requests
-      // and bounded concurrency so global filters remain accurate.
-      if (hasMore) {
-        // Start at page 1 with the new limit to avoid skipping jobs 11-100.
-        const bulkFirst = await fetchPage(1, BACKGROUND_PAGE_SIZE);
-        if (!isCurrent()) return;
-        loadedJobs = mergeJobPages(loadedJobs, bulkFirst.data);
-        setJobs(loadedJobs);
-
-        const bulkPageCount = pageCountFrom(bulkFirst, BACKGROUND_PAGE_SIZE);
-        const bulkTotal = Number(
-          bulkFirst.total ?? bulkFirst.totalJobs ?? bulkFirst.totalCount,
-        );
-        if (Number.isFinite(bulkTotal)) setServerTotal(bulkTotal);
-
-        for (
-          let start = 2;
-          start <= bulkPageCount;
-          start += BACKGROUND_CONCURRENCY
-        ) {
-          const end = Math.min(
-            start + BACKGROUND_CONCURRENCY - 1,
-            bulkPageCount,
-          );
-          const pages = await Promise.all(
-            Array.from({ length: end - start + 1 }, (_, index) =>
-              fetchPage(start + index, BACKGROUND_PAGE_SIZE),
-            ),
-          );
-          if (!isCurrent()) return;
-          loadedJobs = mergeJobPages(
-            loadedJobs,
-            pages.flatMap((result) => result.data),
-          );
-          setJobs(loadedJobs);
-        }
-      }
-    } catch (e) {
-      if (isCurrent() && e?.name !== "AbortError") {
-        setError(
-          initialLoaded
-            ? `Some additional jobs could not be loaded. Showing available jobs. ${e.message || ""}`
-            : e.message || "Could not load jobs.",
-        );
-      }
-    } finally {
-      if (isCurrent()) {
-        setLoading(false);
-        setRefreshing(false);
-        setLoadingMore(false);
-      }
-    }
+  const applyFetchState = useCallback((patch) => {
+    if ("jobs" in patch) setJobs(patch.jobs);
+    if ("serverTotal" in patch) setServerTotal(patch.serverTotal);
+    if ("page" in patch) setPage(patch.page);
+    if ("loading" in patch) setLoading(patch.loading);
+    if ("refreshing" in patch) setRefreshing(patch.refreshing);
+    if ("loadingMore" in patch) setLoadingMore(patch.loadingMore);
+    if ("error" in patch) setError(patch.error);
   }, []);
 
-  useEffect(() => {
-    loadJobs();
-    return () => requestRef.current?.abort();
-  }, [loadJobs]);
+  const startFetch = useCallback(
+    (silent = false) => {
+      requestRef.current?.abort();
+      const controller = new AbortController();
+      requestRef.current = controller;
+      const { signal } = controller;
+      loadAllJobsProgressive({
+        signal,
+        silent,
+        isCurrent: () => !signal.aborted && requestRef.current === controller,
+        onState: applyFetchState,
+      });
+    },
+    [applyFetchState],
+  );
 
-  const cityOptions = useMemo(() => cityOptionsFrom(jobs), [jobs]);
+  const loadJobs = useCallback(
+    (silent = false) => {
+      modalBidsCache = null;
+      setLoading(!silent);
+      setRefreshing(silent);
+      setLoadingMore(false);
+      setError(null);
+      if (!silent) setPage(1);
+      startFetch(silent);
+    },
+    [startFetch],
+  );
+
+  useEffect(() => {
+    if (initialSnapshot && !initialSnapshot.shouldRevalidate) {
+      return () => requestRef.current?.abort();
+    }
+    startFetch(Boolean(initialSnapshot));
+    return () => requestRef.current?.abort();
+  }, [initialSnapshot, startFetch]);
+
+  const cityOptions = useMemo(() => cityOptionsFromRecords(jobs), [jobs]);
 
   // Apply city, bid, date and search filters before paging.
-  const baseFilteredJobs = useMemo(
-    () =>
-      jobs.filter(
-        (job) =>
-          matchesDateFilter(job.createdAt, dateFilter, customMonth) &&
-          matchesJobFilters(job, search, cityFilter, bidFilter, activeFilter),
-      ),
-    [
-      jobs,
-      dateFilter,
-      customMonth,
-      search,
-      cityFilter,
-      bidFilter,
-      activeFilter,
-    ],
-  );
+  const baseFilteredJobs = useMemo(() => {
+    const searchNorm = norm(deferredSearch);
+    const cityNorm = norm(deferredCity);
+    const dateRef = getDateFilterReference();
+    return jobs.filter(
+      (record) =>
+        matchesDateRecord(record, dateFilter, customMonth, dateRef) &&
+        matchesJobRecordFilters(
+          record,
+          searchNorm,
+          cityNorm,
+          bidFilter,
+          activeFilter,
+        ),
+    );
+  }, [
+    jobs,
+    dateFilter,
+    customMonth,
+    deferredSearch,
+    deferredCity,
+    bidFilter,
+    activeFilter,
+  ]);
 
-  const filtered = useMemo(
-    () => baseFilteredJobs.filter((job) => matchesStat(job, activeStat)),
-    [baseFilteredJobs, activeStat],
-  );
+  const filtered = useMemo(() => {
+    if (activeStat === "all") return baseFilteredJobs;
+    return baseFilteredJobs.filter((record) =>
+      matchesStatRecord(record, activeStat),
+    );
+  }, [baseFilteredJobs, activeStat]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / JOBS_PER_PAGE));
   const currentPage = Math.min(page, totalPages);
+  const startIndex = (currentPage - 1) * JOBS_PER_PAGE;
   const visibleJobs = useMemo(
-    () =>
-      filtered.slice(
-        (currentPage - 1) * JOBS_PER_PAGE,
-        currentPage * JOBS_PER_PAGE,
-      ),
-    [filtered, currentPage],
+    () => filtered.slice(startIndex, startIndex + JOBS_PER_PAGE),
+    [filtered, startIndex],
+  );
+  const paginationItems = useMemo(
+    () => getPaginationItems(currentPage, totalPages),
+    [currentPage, totalPages],
   );
 
-  // Return to page 1 whenever any filter changes.
-  useEffect(() => {
-    setPage(1);
-  }, [
-    search,
-    cityFilter,
-    bidFilter,
-    dateFilter,
-    customMonth,
-    activeFilter,
-    activeStat,
-  ]);
+  const hasCustomFilters =
+    Boolean(search.trim()) ||
+    Boolean(cityFilter.trim()) ||
+    bidFilter !== "withBids" ||
+    dateFilter !== "all" ||
+    activeFilter !== "all" ||
+    activeStat !== "all";
 
   const changePage = useCallback(
     (nextPage) => {
       setPage(Math.max(1, Math.min(nextPage, totalPages)));
+      const top = listTopRef.current?.getBoundingClientRect().top ?? 0;
+      if (top < 0) {
+        listTopRef.current.scrollIntoView({
+          behavior: "smooth",
+          block: "start",
+        });
+      }
     },
     [totalPages],
   );
@@ -1905,6 +2367,22 @@ export default function JobsScreen() {
     setPage(1);
   };
 
+  const handleStatSelect = useCallback(
+    (key) => {
+      if (key === "withBids" && bidFilter === "withoutBids") {
+        setBidFilter("withBids");
+      }
+      setActiveStat((current) =>
+        current === key && key !== "all" ? "all" : key,
+      );
+      setPage(1);
+    },
+    [bidFilter],
+  );
+
+  const handleOpenJob = useCallback((job) => setSelectedJob(job), []);
+  const handleCloseJob = useCallback(() => setSelectedJob(null), []);
+
   const filters = [
     { key: "all", label: "All", color: colors.accentPrimary },
     {
@@ -1915,32 +2393,61 @@ export default function JobsScreen() {
     { key: "Job Posted", label: "Job Posted", color: colors.accentSecondary },
     { key: "Intercity", label: "Intercity", color: colors.accentSecondary },
     { key: "Within City", label: "Within City", color: colors.accentPrimary },
+    {
+      key: "Within Complex",
+      label: "Within Complex",
+      color: colors.accentQuaternary,
+    },
   ];
+
+  const pageButtonBase = {
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+    minWidth: 32,
+    height: 32,
+    padding: "0 10px",
+    borderRadius: 8,
+    border: `1px solid ${colors.borderInput}`,
+    background: colors.accentIconBg,
+    color: colors.accentPrimary,
+    fontSize: 12,
+    fontWeight: 650,
+    cursor: "pointer",
+  };
 
   return (
     <div
+      className="pine-all-jobs"
       style={{
         background: colors.pageBg,
         minHeight: "100vh",
-        padding: "28px 32px",
+        padding: "clamp(16px, 2.5vw, 32px)",
         transition: "background 0.25s ease",
       }}
     >
       <style>{`
         @keyframes skPulse { 0%,100%{opacity:.4} 50%{opacity:.8} }
-        @keyframes fadeUp  { from{opacity:0;transform:translateY(10px)} to{opacity:1;transform:none} }
+        @keyframes fadeUp  { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:none} }
         @keyframes spin    { to{transform:rotate(360deg)} }
+        .pine-all-jobs button:focus-visible, .pine-all-jobs article:focus-visible { outline: 2px solid ${colors.accentPrimary}; outline-offset: 2px; }
+        .pine-all-jobs button:disabled { cursor: not-allowed !important; }
       `}</style>
 
-      {/* Page Header */}
-      <div
+      {/* Page Header Card */}
+      <header
         style={{
+          background: colors.cardBg,
+          border: `1px solid ${colors.borderMid}`,
+          borderRadius: 16,
+          padding: "18px 20px",
+          marginBottom: 16,
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
           flexWrap: "wrap",
-          gap: 12,
-          marginBottom: 20,
+          gap: 14,
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
@@ -1954,17 +2461,18 @@ export default function JobsScreen() {
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
+              flexShrink: 0,
             }}
           >
-            <Gavel size={22} color={colors.accentPrimary} />
+            <Briefcase size={22} color={colors.accentPrimary} />
           </div>
           <div>
             <h1
               style={{
-                fontSize: 24,
+                fontSize: 23,
                 fontWeight: 800,
                 color: colors.textPrimary,
-                letterSpacing: "-0.5px",
+                letterSpacing: "-0.4px",
                 margin: 0,
               }}
             >
@@ -1974,25 +2482,79 @@ export default function JobsScreen() {
               style={{
                 fontSize: 12,
                 color: colors.textMuted,
-                fontFamily: "monospace",
-                marginTop: 2,
+                margin: "4px 0 0",
+                fontVariantNumeric: "tabular-nums",
               }}
             >
-              Showing{" "}
-              {filtered.length ? (currentPage - 1) * JOBS_PER_PAGE + 1 : 0}–
-              {Math.min(currentPage * JOBS_PER_PAGE, filtered.length)} of{" "}
-              {filtered.length} matching jobs
-              {loadingMore && " · Loading more…"}
+              Showing {filtered.length ? startIndex + 1 : 0}–
+              {Math.min(startIndex + JOBS_PER_PAGE, filtered.length)} of{" "}
+              {filtered.length} matching{" "}
+              {filtered.length === 1 ? "job" : "jobs"}
+              {loadingMore &&
+                (serverTotal !== null && serverTotal > jobs.length
+                  ? ` · Loading (${jobs.length}/${serverTotal})…`
+                  : " · Loading more…")}
             </p>
           </div>
         </div>
 
+        <button
+          type="button"
+          onClick={() => loadJobs(jobs.length > 0)}
+          disabled={loading || refreshing}
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 7,
+            background: colors.accentIconBg,
+            color: colors.accentPrimary,
+            border: `1px solid ${colors.borderInput}`,
+            borderRadius: 10,
+            padding: "9px 14px",
+            cursor: "pointer",
+            fontSize: 12,
+            fontWeight: 650,
+            opacity: loading || refreshing ? 0.55 : 1,
+          }}
+        >
+          <RefreshCw
+            size={14}
+            style={{
+              animation: refreshing ? "spin 0.8s linear infinite" : "none",
+            }}
+          />
+          {refreshing ? "Refreshing…" : "Refresh"}
+        </button>
+      </header>
+
+      {/* Stats */}
+      {!loading && (
+        <SummaryBar
+          records={baseFilteredJobs}
+          activeStat={activeStat}
+          onSelect={handleStatSelect}
+        />
+      )}
+
+      {/* Dedicated Filter Toolbar */}
+      <section
+        aria-label="Job filters"
+        style={{
+          background: colors.cardBg,
+          border: `1px solid ${colors.borderMid}`,
+          borderRadius: 14,
+          padding: 14,
+          marginBottom: 16,
+          display: "grid",
+          gap: 12,
+        }}
+      >
         <div
           style={{
             display: "flex",
-            gap: 8,
             alignItems: "center",
             flexWrap: "wrap",
+            gap: 10,
           }}
         >
           {/* Search */}
@@ -2002,29 +2564,61 @@ export default function JobsScreen() {
               alignItems: "center",
               gap: 8,
               background: colors.inputBg,
-              border: `1px solid ${colors.borderInput}`,
+              border: `1px solid ${search ? colors.accentPrimary : colors.borderInput}`,
               borderRadius: 10,
-              padding: "7px 12px",
+              padding: "8px 12px",
+              flex: "1 1 250px",
+              minWidth: 0,
             }}
           >
-            <Search size={13} color={colors.textMuted} />
+            <Search
+              size={14}
+              color={search ? colors.accentPrimary : colors.textMuted}
+              style={{ flexShrink: 0 }}
+            />
             <input
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search city, name…"
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
+              aria-label="Search jobs"
+              placeholder="Search customer, job ID, city, or location…"
               style={{
-                background: "none",
+                background: "transparent",
                 border: "none",
                 outline: "none",
                 color: colors.textPrimary,
-                fontSize: 13,
-                width: 200,
+                fontSize: 12,
+                flex: 1,
+                minWidth: 0,
                 fontFamily: "inherit",
               }}
             />
+            {search && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch("");
+                  setPage(1);
+                }}
+                aria-label="Clear search"
+                title="Clear search"
+                style={{
+                  border: 0,
+                  background: "transparent",
+                  color: colors.textMuted,
+                  cursor: "pointer",
+                  display: "flex",
+                  padding: 0,
+                }}
+              >
+                <X size={14} />
+              </button>
+            )}
           </div>
 
-          {/* City filter: use API city suggestions or type a city manually. */}
+          {/* City filter */}
           <div
             style={{
               display: "flex",
@@ -2035,15 +2629,20 @@ export default function JobsScreen() {
               border: `1px solid ${cityFilter ? colors.accentPrimary : colors.borderInput}`,
               borderRadius: 10,
               background: colors.inputBg,
+              flex: "0 1 185px",
             }}
           >
             <MapPin
               size={14}
               color={cityFilter ? colors.accentPrimary : colors.textMuted}
+              style={{ flexShrink: 0 }}
             />
             <input
               value={cityFilter}
-              onChange={(event) => setCityFilter(event.target.value)}
+              onChange={(event) => {
+                setCityFilter(event.target.value);
+                setPage(1);
+              }}
               list="jobs-city-options"
               placeholder="All cities"
               aria-label="Filter by pickup or drop city"
@@ -2052,7 +2651,8 @@ export default function JobsScreen() {
                 border: 0,
                 outline: "none",
                 color: colors.textPrimary,
-                width: 130,
+                width: "100%",
+                minWidth: 90,
                 fontSize: 12,
                 fontFamily: "inherit",
               }}
@@ -2065,7 +2665,10 @@ export default function JobsScreen() {
             {cityFilter && (
               <button
                 type="button"
-                onClick={() => setCityFilter("")}
+                onClick={() => {
+                  setCityFilter("");
+                  setPage(1);
+                }}
                 aria-label="Clear city filter"
                 title="Clear city"
                 style={{
@@ -2074,6 +2677,7 @@ export default function JobsScreen() {
                   color: colors.textMuted,
                   cursor: "pointer",
                   display: "flex",
+                  padding: 0,
                 }}
               >
                 <X size={14} />
@@ -2081,7 +2685,7 @@ export default function JobsScreen() {
             )}
           </div>
 
-          {/* Only jobs with at least one bid are visible by default. */}
+          {/* Bid filter */}
           <div
             style={{
               display: "flex",
@@ -2105,6 +2709,7 @@ export default function JobsScreen() {
               onChange={(event) => {
                 setBidFilter(event.target.value);
                 if (activeStat === "withBids") setActiveStat("all");
+                setPage(1);
               }}
               aria-label="Filter jobs by bids"
               style={{
@@ -2170,7 +2775,10 @@ export default function JobsScreen() {
             </span>
             <select
               value={dateFilter}
-              onChange={(event) => setDateFilter(event.target.value)}
+              onChange={(event) => {
+                setDateFilter(event.target.value);
+                setPage(1);
+              }}
               aria-label="Filter jobs by posted date"
               style={{
                 minWidth: 105,
@@ -2225,7 +2833,10 @@ export default function JobsScreen() {
               <input
                 type="month"
                 value={customMonth}
-                onChange={(event) => setCustomMonth(event.target.value)}
+                onChange={(event) => {
+                  setCustomMonth(event.target.value);
+                  setPage(1);
+                }}
                 aria-label="Choose a month"
                 style={{
                   width: 142,
@@ -2241,95 +2852,77 @@ export default function JobsScreen() {
               />
             )}
           </div>
+        </div>
 
-          {/* Filter pills */}
-          {filters.map(({ key, label, color }) => (
-            <button
-              key={key}
-              onClick={() => {
-                setActiveFilter(key);
-                setActiveStat("all");
-              }}
-              style={{
-                padding: "7px 16px",
-                borderRadius: 20,
-                cursor: "pointer",
-                fontSize: 11,
-                fontWeight: 700,
-                fontFamily: "monospace",
-                border:
-                  activeFilter === key
-                    ? `1px solid ${color}`
-                    : `1px solid ${colors.borderSubtle}`,
-                background:
-                  activeFilter === key ? `${color}18` : colors.accentIconBg,
-                color: activeFilter === key ? color : colors.textMuted,
-                transition: "all 0.15s",
-              }}
-            >
-              {key === "all" ? `All (${filtered.length})` : label}
-            </button>
-          ))}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 8,
+            paddingTop: 10,
+            borderTop: `1px solid ${colors.borderSubtle}`,
+          }}
+        >
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {filters.map(({ key, label, color }) => (
+              <button
+                type="button"
+                key={key}
+                onClick={() => {
+                  setActiveFilter(key);
+                  setActiveStat("all");
+                  setPage(1);
+                }}
+                aria-pressed={activeFilter === key}
+                style={{
+                  padding: "7px 14px",
+                  borderRadius: 20,
+                  cursor: "pointer",
+                  fontSize: 11,
+                  fontWeight: 700,
+                  fontFamily: "monospace",
+                  border:
+                    activeFilter === key
+                      ? `1px solid ${color}`
+                      : `1px solid ${colors.borderSubtle}`,
+                  background:
+                    activeFilter === key ? `${color}18` : colors.accentIconBg,
+                  color: activeFilter === key ? color : colors.textMuted,
+                  transition: "all 0.15s",
+                }}
+              >
+                {key === "all" ? `All (${filtered.length})` : label}
+              </button>
+            ))}
+          </div>
 
           <button
             type="button"
             onClick={resetFilters}
-            style={{
-              border: `1px solid ${colors.borderInput}`,
-              borderRadius: 10,
-              padding: "8px 12px",
-              background: colors.inputBg,
-              color: colors.textSecondary,
-              cursor: "pointer",
-              fontSize: 12,
-            }}
-          >
-            Reset filters
-          </button>
-
-          {/* Refresh */}
-          <button
-            onClick={() => loadJobs(true)}
-            disabled={loading || refreshing}
+            disabled={!hasCustomFilters}
             style={{
               display: "inline-flex",
               alignItems: "center",
               gap: 6,
-              background: colors.accentIconBg,
-              color: colors.accentPrimary,
-              border: `1px solid ${colors.borderInput}`,
+              border: `1px solid ${hasCustomFilters ? colors.borderInput : colors.borderSubtle}`,
               borderRadius: 10,
-              padding: "8px 14px",
+              padding: "7px 12px",
+              background: hasCustomFilters
+                ? colors.accentIconBg
+                : colors.inputBg,
+              color: hasCustomFilters ? colors.accentPrimary : colors.textMuted,
+              opacity: hasCustomFilters ? 1 : 0.55,
               cursor: "pointer",
               fontSize: 12,
-              opacity: loading || refreshing ? 0.5 : 1,
+              fontWeight: 600,
             }}
           >
-            <RefreshCw
-              size={13}
-              style={{
-                animation: refreshing ? "spin 0.8s linear infinite" : "none",
-              }}
-            />{" "}
-            Refresh
+            <RotateCcw size={13} /> Reset filters
           </button>
         </div>
-      </div>
-
-      {/* Stats */}
-      {!loading && (
-        <SummaryBar
-          jobs={baseFilteredJobs}
-          activeStat={activeStat}
-          onSelect={(key) => {
-            if (key === "withBids" && bidFilter === "withoutBids")
-              setBidFilter("withBids");
-            setActiveStat((current) =>
-              current === key && key !== "all" ? "all" : key,
-            );
-          }}
-        />
-      )}
+      </section>
 
       {loadingMore && !loading && (
         <div
@@ -2365,6 +2958,7 @@ export default function JobsScreen() {
       {/* Error */}
       {error && !loading && (
         <div
+          role="alert"
           style={{
             background: colors.chipRejectedBg,
             border: `1px solid ${colors.chipRejectedBorder}`,
@@ -2386,6 +2980,7 @@ export default function JobsScreen() {
             {jobs.length ? "Job load warning" : "Failed to load jobs"} — {error}
           </span>
           <button
+            type="button"
             onClick={() => loadJobs()}
             style={{
               marginLeft: "auto",
@@ -2396,6 +2991,7 @@ export default function JobsScreen() {
               padding: "6px 14px",
               cursor: "pointer",
               fontSize: 12,
+              fontWeight: 600,
             }}
           >
             Retry
@@ -2404,26 +3000,30 @@ export default function JobsScreen() {
       )}
 
       {/* Cards */}
-      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div
+        ref={listTopRef}
+        style={{ display: "flex", flexDirection: "column", gap: 12 }}
+      >
         {loading ? (
-          Array.from({ length: 4 }).map((_, i) => <JobCardSkeleton key={i} />)
+          Array.from({ length: 5 }).map((_, i) => <JobCardSkeleton key={i} />)
         ) : filtered.length === 0 ? (
           <div
             style={{
               background: colors.cardBg,
               border: `1px solid ${colors.borderMid}`,
               borderRadius: 16,
-              padding: "64px 32px",
+              padding: "56px 32px",
               display: "flex",
               flexDirection: "column",
               alignItems: "center",
-              gap: 14,
+              gap: 12,
+              textAlign: "center",
             }}
           >
             <div
               style={{
-                width: 60,
-                height: 60,
+                width: 58,
+                height: 58,
                 borderRadius: 16,
                 background: colors.accentIconBg,
                 border: `1px solid ${colors.borderInput}`,
@@ -2432,35 +3032,63 @@ export default function JobsScreen() {
                 justifyContent: "center",
               }}
             >
-              <Gavel
+              <Briefcase
                 size={24}
                 color={colors.accentPrimary}
-                style={{ opacity: 0.4 }}
+                style={{ opacity: 0.6 }}
               />
             </div>
             <p
-              style={{ fontSize: 15, fontWeight: 600, color: colors.textMuted }}
+              style={{
+                fontSize: 15,
+                fontWeight: 700,
+                color: colors.textPrimary,
+                margin: 0,
+              }}
             >
-              {loadingMore ? "Finding matching jobs…" : "No jobs found"}
+              {loadingMore ? "Finding matching jobs…" : "No matching jobs found"}
             </p>
             <p
               style={{
                 fontSize: 12,
-                color: colors.textFaint,
-                fontFamily: "monospace",
+                color: colors.textMuted,
+                margin: 0,
               }}
             >
               {loadingMore
                 ? "More jobs are loading in the background."
-                : "Try adjusting your search or filter"}
+                : "Try adjusting your search, city, or status filters."}
             </p>
+            {hasCustomFilters && !loadingMore && (
+              <button
+                type="button"
+                onClick={resetFilters}
+                style={{
+                  marginTop: 4,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: "8px 14px",
+                  borderRadius: 10,
+                  border: `1px solid ${colors.borderInput}`,
+                  background: colors.accentIconBg,
+                  color: colors.accentPrimary,
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                }}
+              >
+                <RotateCcw size={13} /> Reset filters
+              </button>
+            )}
           </div>
         ) : (
-          visibleJobs.map((job, i) => (
+          visibleJobs.map((record, i) => (
             <JobCard
-              key={job._id ?? job.id ?? job.jobId ?? `${currentPage}-${i}`}
-              job={job}
+              key={record.rowKey}
+              record={record}
               index={i}
+              onOpen={handleOpenJob}
             />
           ))
         )}
@@ -2482,68 +3110,102 @@ export default function JobsScreen() {
             borderRadius: 12,
           }}
         >
-          <span style={{ color: colors.textMuted, fontSize: 12 }}>
-            Showing {(currentPage - 1) * JOBS_PER_PAGE + 1}–
-            {Math.min(currentPage * JOBS_PER_PAGE, filtered.length)} of{" "}
-            {filtered.length} jobs
-            {loadingMore && " (loaded so far)"}
+          <span
+            style={{
+              color: colors.textMuted,
+              fontSize: 12,
+              fontVariantNumeric: "tabular-nums",
+            }}
+          >
+            Showing {startIndex + 1}–
+            {Math.min(startIndex + JOBS_PER_PAGE, filtered.length)} of{" "}
+            {filtered.length} {filtered.length === 1 ? "job" : "jobs"} · Page{" "}
+            {currentPage} of {totalPages}
+            {loadingMore ? " (loading more…)" : ""}
           </span>
-          <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 6,
+            }}
+          >
             <button
               type="button"
               onClick={() => changePage(currentPage - 1)}
               disabled={currentPage <= 1}
+              aria-label="Previous page"
               style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 5,
-                padding: "8px 12px",
-                borderRadius: 9,
-                border: `1px solid ${colors.borderInput}`,
-                background: colors.accentIconBg,
-                color: colors.accentPrimary,
-                cursor: currentPage <= 1 ? "not-allowed" : "pointer",
+                ...pageButtonBase,
                 opacity: currentPage <= 1 ? 0.45 : 1,
-                fontSize: 12,
-                fontWeight: 600,
               }}
             >
-              <ChevronLeft size={15} /> Previous
+              <ChevronLeft size={14} /> Previous
             </button>
-            <span
-              style={{
-                color: colors.textPrimary,
-                fontSize: 12,
-                fontWeight: 700,
-                whiteSpace: "nowrap",
-              }}
-            >
-              {currentPage} / {totalPages}
-              {loadingMore ? "+" : ""}
-            </span>
+
+            {paginationItems.map((item) =>
+              typeof item === "number" ? (
+                <button
+                  key={item}
+                  type="button"
+                  onClick={() => changePage(item)}
+                  aria-label={`Page ${item}`}
+                  aria-current={item === currentPage ? "page" : undefined}
+                  style={{
+                    ...pageButtonBase,
+                    padding: "0 8px",
+                    fontVariantNumeric: "tabular-nums",
+                    background:
+                      item === currentPage
+                        ? colors.accentPrimary
+                        : colors.accentIconBg,
+                    color:
+                      item === currentPage
+                        ? colors.pageBg
+                        : colors.accentPrimary,
+                    borderColor:
+                      item === currentPage
+                        ? colors.accentPrimary
+                        : colors.borderInput,
+                  }}
+                >
+                  {item}
+                </button>
+              ) : (
+                <span
+                  key={item}
+                  aria-hidden="true"
+                  style={{
+                    padding: "0 4px",
+                    color: colors.textMuted,
+                    fontSize: 12,
+                    userSelect: "none",
+                  }}
+                >
+                  …
+                </span>
+              ),
+            )}
+
             <button
               type="button"
               onClick={() => changePage(currentPage + 1)}
               disabled={currentPage >= totalPages}
+              aria-label="Next page"
               style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 5,
-                padding: "8px 12px",
-                borderRadius: 9,
-                border: `1px solid ${colors.borderInput}`,
-                background: colors.accentIconBg,
-                color: colors.accentPrimary,
-                cursor: currentPage >= totalPages ? "not-allowed" : "pointer",
+                ...pageButtonBase,
                 opacity: currentPage >= totalPages ? 0.45 : 1,
-                fontSize: 12,
-                fontWeight: 600,
               }}
             >
-              Next <ChevronRight size={15} />
+              Next <ChevronRight size={14} />
             </button>
           </div>
         </nav>
+      )}
+
+      {selectedJob && (
+        <JobDetailsModal job={selectedJob} onClose={handleCloseJob} />
       )}
     </div>
   );

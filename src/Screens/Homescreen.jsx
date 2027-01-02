@@ -1,4 +1,12 @@
-import { useEffect, useState, useMemo } from "react";
+import {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Users,
   ShieldCheck,
@@ -9,6 +17,10 @@ import {
   Gavel,
   TrendingUp,
   Search,
+  RefreshCw,
+  ChevronLeft,
+  ChevronRight,
+  X,
 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useTheme } from "../context/ThemeContext";
@@ -16,9 +28,32 @@ import { BASE_URL as API_BASE_URL, BASE_URL2 } from "../api/config";
 
 const BASE_URL = "https://pineapplebyele.com/";
 
-// New cache key to avoid using old cached vendor data.
-const CACHE_KEY = "dashboard_vendors_v2";
+const CACHE_KEY = "dashboard_state_v3";
 const CACHE_TTL = 2 * 60 * 1000;
+const STALE_REVALIDATE_MS = 30 * 1000;
+const SUBSCRIPTION_CONCURRENCY = 16;
+const VENDORS_PER_PAGE = 20;
+
+const HEADER_DATE_FORMATTER = new Intl.DateTimeFormat("en-IN", {
+  weekday: "long",
+  year: "numeric",
+  month: "long",
+  day: "numeric",
+});
+const CREATED_AT_FORMATTER = new Intl.DateTimeFormat("en-IN", {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
+let dashboardMemoryCache = null;
+
+function getAuthTokenKey() {
+  try {
+    return localStorage.getItem("token") || "";
+  } catch {
+    return "";
+  }
+}
 
 // ─── Date helpers: DATE ONLY, ignore time ─────────────────────────────────────
 
@@ -66,35 +101,183 @@ function getVendorCreatedAt(item) {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
+function prepareVendorRecord(item, fallbackIndex = 0, todayDate, cutoffDate) {
+  const p = item?.partner ?? item ?? {};
+  const createdAt = getVendorCreatedAt(item);
+  const createdDate = getVendorCreatedDate(item);
+  const kycStatus = kycValue(p.kycstatus);
+  const kycType =
+    kycStatus === 1
+      ? "verified"
+      : kycStatus === 2
+        ? "rejected"
+        : kycStatus === 0
+          ? "pending"
+          : "unknown";
+  const fullname = String(p.fullname || "").trim();
+  const email = String(p.email || "").trim();
+  const city = String(p.city || "").trim();
+  const state = String(p.state || "").trim();
+  const phone = String(p.phone_number || "").trim();
+
+  return {
+    ...item,
+    partner: p,
+    _key: p.user_id ? String(p.user_id) : `vendor-${fallbackIndex}`,
+    _fullname: fullname,
+    _sortName: fullname.toLowerCase(),
+    _email: email,
+    _businessName: String(p.businessname || "").trim(),
+    _locationText: [city, state].filter(Boolean).join(", "),
+    _phone: phone,
+    _createdDate: createdDate,
+    _createdAtText: createdAt ? CREATED_AT_FORMATTER.format(createdAt) : "—",
+    _kycStatus: kycStatus,
+    _kycType: kycType,
+    _isNewVendor:
+      Boolean(createdDate) &&
+      createdDate >= cutoffDate &&
+      createdDate <= todayDate,
+    _searchText: [fullname, email, city, phone]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase(),
+  };
+}
+
+function buildPreparedVendors(list) {
+  const todayDate = getLocalDateString(new Date());
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - 6);
+  const cutoffDate = getLocalDateString(cutoff);
+  return list.map((item, index) =>
+    prepareVendorRecord(item, index, todayDate, cutoffDate),
+  );
+}
+
 // ─── Cache helpers ────────────────────────────────────────────────────────────
 
-function readCache() {
+function readDashboardCache() {
+  const tokenKey = getAuthTokenKey();
+  const now = Date.now();
+  if (
+    dashboardMemoryCache &&
+    dashboardMemoryCache.tokenKey === tokenKey &&
+    now - dashboardMemoryCache.ts <= CACHE_TTL
+  ) {
+    return {
+      vendors: dashboardMemoryCache.vendors,
+      totalJobs: dashboardMemoryCache.totalJobs,
+      totalBids: dashboardMemoryCache.totalBids,
+      subsDone: dashboardMemoryCache.subsDone,
+      shouldRevalidate: now - dashboardMemoryCache.ts > STALE_REVALIDATE_MS,
+    };
+  }
   try {
     const raw = localStorage.getItem(CACHE_KEY);
-
     if (!raw) return null;
-
-    const { ts, data } = JSON.parse(raw);
-
-    if (Date.now() - ts > CACHE_TTL) return null;
-
-    return data;
+    const parsed = JSON.parse(raw);
+    if (
+      !parsed ||
+      parsed.tokenKey !== tokenKey ||
+      !Array.isArray(parsed.vendors) ||
+      typeof parsed.ts !== "number" ||
+      !Number.isFinite(parsed.ts) ||
+      now < parsed.ts ||
+      now - parsed.ts > CACHE_TTL
+    ) {
+      return null;
+    }
+    const vendors = buildPreparedVendors(parsed.vendors);
+    const subsDone = Boolean(parsed.subsDone);
+    const totalJobs =
+      typeof parsed.totalJobs === "number" ? parsed.totalJobs : null;
+    const totalBids =
+      typeof parsed.totalBids === "number" ? parsed.totalBids : null;
+    dashboardMemoryCache = {
+      tokenKey,
+      ts: parsed.ts,
+      vendors,
+      totalJobs,
+      totalBids,
+      subsDone,
+    };
+    return {
+      vendors,
+      totalJobs,
+      totalBids,
+      subsDone,
+      shouldRevalidate: true,
+    };
   } catch {
     return null;
   }
 }
 
-function writeCache(data) {
+function writeDashboardCache({ vendors, totalJobs, totalBids, subsDone }) {
+  const tokenKey = getAuthTokenKey();
+  const ts = Date.now();
+  dashboardMemoryCache = {
+    tokenKey,
+    ts,
+    vendors,
+    totalJobs,
+    totalBids,
+    subsDone,
+  };
   try {
-    localStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data }));
+    const minimalVendors = vendors.map((item) => ({
+      partner: item.partner,
+      create_date: item.create_date,
+      subscription_status: item.subscription_status,
+    }));
+    localStorage.setItem(
+      CACHE_KEY,
+      JSON.stringify({
+        tokenKey,
+        ts,
+        vendors: minimalVendors,
+        totalJobs,
+        totalBids,
+        subsDone,
+      }),
+    );
   } catch {
-    // Ignore storage errors.
+    // Ignore storage quota or serialization errors.
   }
+}
+
+function getPaginationItems(currentPage, totalPages) {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, index) => index + 1);
+  }
+  if (currentPage <= 3) {
+    return [1, 2, 3, 4, "ellipsis-right", totalPages];
+  }
+  if (currentPage >= totalPages - 2) {
+    return [
+      1,
+      "ellipsis-left",
+      totalPages - 3,
+      totalPages - 2,
+      totalPages - 1,
+      totalPages,
+    ];
+  }
+  return [
+    1,
+    "ellipsis-left",
+    currentPage - 1,
+    currentPage,
+    currentPage + 1,
+    "ellipsis-right",
+    totalPages,
+  ];
 }
 
 // ─── Concurrency limiter ──────────────────────────────────────────────────────
 
-async function limitConcurrency(tasks, limit = 8) {
+async function limitConcurrency(tasks, limit = SUBSCRIPTION_CONCURRENCY) {
   const results = new Array(tasks.length);
   let index = 0;
 
@@ -119,7 +302,7 @@ async function limitConcurrency(tasks, limit = 8) {
 
 // ─── Stat Card ────────────────────────────────────────────────────────────────
 
-function StatCard({
+const StatCard = memo(function StatCard({
   title,
   count,
   growth,
@@ -177,7 +360,7 @@ function StatCard({
       ) : (
         <p
           className="text-4xl font-bold tracking-tight leading-none"
-          style={{ color: colors.textPrimary }}
+          style={{ color: colors.textPrimary, fontVariantNumeric: "tabular-nums" }}
         >
           {count ?? "—"}
         </p>
@@ -203,16 +386,9 @@ function StatCard({
         <TrendingUp size={12} />
         {growth}
       </div>
-
-      <style>{`
-        @keyframes pulse {
-          0%,100% { opacity: .4 }
-          50% { opacity: .85 }
-        }
-      `}</style>
     </button>
   );
-}
+});
 
 // ─── Status Chip ──────────────────────────────────────────────────────────────
 
@@ -284,6 +460,8 @@ function Avatar({ name, pic }) {
       <img
         src={BASE_URL + pic}
         alt={name}
+        loading="lazy"
+        decoding="async"
         onError={() => setImgError(true)}
         className="w-9 h-9 rounded-full flex-shrink-0 object-cover"
         style={{ border: colors.borderAvatar }}
@@ -305,15 +483,310 @@ function Avatar({ name, pic }) {
   );
 }
 
+const VendorRow = memo(function VendorRow({ item, colors, onOpen }) {
+  const p = item.partner || {};
+  return (
+    <tr
+      onClick={() => onOpen(p.user_id)}
+      className="transition-colors duration-100"
+      style={{
+        borderBottom: `1px solid ${colors.borderRow}`,
+        cursor: "pointer",
+      }}
+      onMouseEnter={(e) => {
+        e.currentTarget.style.background = colors.rowHoverBg;
+      }}
+      onMouseLeave={(e) => {
+        e.currentTarget.style.background = "transparent";
+      }}
+    >
+      {/* Vendor */}
+      <td className="px-6 py-4">
+        <div className="flex items-center gap-3">
+          <Avatar name={item._fullname} pic={p.profilepic} />
+
+          <div>
+            <p
+              className="text-sm font-semibold"
+              style={{ color: colors.textPrimary }}
+            >
+              {item._fullname || "—"}
+            </p>
+
+            <div className="flex flex-wrap items-center gap-2 mt-0.5">
+              <p
+                className="text-xs"
+                style={{
+                  color: colors.textMono,
+                  fontFamily: "monospace",
+                }}
+              >
+                {item._email || "—"}
+              </p>
+
+              {item._isNewVendor && (
+                <span
+                  className="rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wide"
+                  style={{
+                    background: colors.accentBadgeBg,
+                    color: colors.accentPrimary,
+                    border: `1px solid ${colors.borderHover}`,
+                    fontFamily: "monospace",
+                  }}
+                >
+                  New
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+      </td>
+
+      {/* Created At */}
+      <td className="px-6 py-4 whitespace-nowrap">
+        <span
+          className="text-xs"
+          style={{
+            color: colors.textMono,
+            fontFamily: "monospace",
+          }}
+        >
+          {item._createdAtText}
+        </span>
+      </td>
+
+      {/* Business Name */}
+      <td className="px-6 py-4">
+        <span className="text-sm" style={{ color: colors.textSecondary }}>
+          {item._businessName || "—"}
+        </span>
+      </td>
+
+      {/* Location */}
+      <td className="px-6 py-4">
+        <span className="text-sm" style={{ color: colors.textSecondary }}>
+          {item._locationText || "—"}
+        </span>
+      </td>
+
+      {/* Phone */}
+      <td className="px-6 py-4">
+        <span
+          className="text-xs"
+          style={{
+            color: colors.textPhone,
+            fontFamily: "monospace",
+          }}
+        >
+          {item._phone || "—"}
+        </span>
+      </td>
+
+      {/* KYC */}
+      <td className="px-6 py-4">
+        <Chip type={item._kycType} />
+      </td>
+
+      {/* Subscription */}
+      <td className="px-6 py-4">
+        {item.subscription_status === "loading" ? (
+          <div
+            className="h-6 w-14 rounded-full"
+            style={{
+              background: colors.accentSkeletonBg,
+              animation: "pulse 1.2s ease-in-out infinite",
+            }}
+          />
+        ) : (
+          <Chip type={item.subscription_status} />
+        )}
+      </td>
+    </tr>
+  );
+});
+
+async function fetchCountEndpoint(base, path, field, signal) {
+  const res = await fetch(`${base}/${path}`, { signal });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  const raw = data?.[field];
+  if (
+    data?.success === false ||
+    raw == null ||
+    raw === "" ||
+    !Number.isSafeInteger(Number(raw)) ||
+    Number(raw) < 0
+  ) {
+    throw new Error("Invalid count");
+  }
+  return Number(raw);
+}
+
+async function loadDashboardData({
+  signal,
+  silent = false,
+  isCurrent,
+  onState,
+}) {
+  const base2 = BASE_URL2.replace(/\/$/, "");
+  let resolvedJobs = null;
+  let resolvedBids = null;
+  let resolvedVendors = [];
+  let resolvedSubsDone = false;
+
+  const syncCache = () => {
+    if (resolvedVendors.length > 0 && resolvedSubsDone) {
+      writeDashboardCache({
+        vendors: resolvedVendors,
+        totalJobs: resolvedJobs,
+        totalBids: resolvedBids,
+        subsDone: true,
+      });
+    }
+  };
+
+  // Start independent counts in parallel with vendor list.
+  const jobsPromise = fetchCountEndpoint(
+    base2,
+    "getLocations?page=1&limit=1",
+    "total",
+    signal,
+  )
+    .then((count) => {
+      if (!isCurrent()) return;
+      resolvedJobs = count;
+      onState({ totalJobs: count, jobsLoading: false });
+    })
+    .catch((err) => {
+      if (isCurrent() && err?.name !== "AbortError") {
+        onState({ totalJobs: null, jobsLoading: false });
+      }
+    });
+
+  const bidsPromise = fetchCountEndpoint(base2, "getAllBidsForCRM", "count", signal)
+    .then((count) => {
+      if (!isCurrent()) return;
+      resolvedBids = count;
+      onState({ totalBids: count, bidsLoading: false });
+    })
+    .catch((err) => {
+      if (isCurrent() && err?.name !== "AbortError") {
+        onState({ totalBids: null, bidsLoading: false });
+      }
+    });
+
+  const vendorsPromise = (async () => {
+    let vendorsOnly;
+    try {
+      const res = await fetch(`${API_BASE_URL}getuser.php`, { signal });
+      if (!res.ok) throw new Error(`API error: ${res.status}`);
+      const data = await res.json();
+      const all = Array.isArray(data)
+        ? data
+        : Array.isArray(data?.data)
+          ? data.data
+          : null;
+      if (!all) throw new Error("Invalid vendor response");
+
+      vendorsOnly = buildPreparedVendors(
+        all
+          .filter((item) => {
+            const partner = item?.partner ?? item;
+            return (
+              String(partner?.user_role || "")
+                .trim()
+                .toLowerCase() === "vendor"
+            );
+          })
+          .map((item) => ({ ...item, partner: item?.partner ?? item })),
+      );
+    } catch (err) {
+      if (isCurrent() && err?.name !== "AbortError") {
+        console.error("Vendor fetch failed:", err);
+        onState({
+          ...(!silent ? { vendorError: true } : {}),
+          loading: false,
+          subsDone: true,
+        });
+      }
+      return;
+    }
+
+    if (!isCurrent()) return;
+
+    if (!silent) {
+      onState({
+        vendors: vendorsOnly.map((vendor) => ({
+          ...vendor,
+          subscription_status: "loading",
+        })),
+        vendorError: false,
+        loading: false,
+      });
+    }
+
+    const tasks = vendorsOnly.map((item) => async () => {
+      const userId = item.partner?.user_id;
+      if (!userId) {
+        return { ...item, subscription_status: "unknown" };
+      }
+      try {
+        const subRes = await fetch(
+          `${base2}/checkActiveSubscription/${userId}`,
+          { signal },
+        );
+        if (!subRes.ok) throw new Error(`Subscription API: ${subRes.status}`);
+        const subData = await subRes.json();
+        if (typeof subData?.hasActiveSubscription !== "boolean") {
+          throw new Error("Invalid subscription response");
+        }
+        return {
+          ...item,
+          subscription_status: subData.hasActiveSubscription
+            ? "paid"
+            : "unpaid",
+          subscription_data: subData,
+        };
+      } catch {
+        return { ...item, subscription_status: "unknown" };
+      }
+    });
+
+    const withSubs = await limitConcurrency(tasks, SUBSCRIPTION_CONCURRENCY);
+    if (!isCurrent()) return;
+
+    resolvedVendors = withSubs.filter(Boolean);
+    resolvedSubsDone = true;
+    onState({
+      vendors: resolvedVendors,
+      vendorError: false,
+      loading: false,
+      subsDone: true,
+    });
+  })();
+
+  await Promise.allSettled([jobsPromise, bidsPromise, vendorsPromise]);
+  if (isCurrent()) {
+    syncCache();
+    onState({ refreshing: false });
+  }
+}
+
 // ─── Dashboard ────────────────────────────────────────────────────────────────
 
 export default function Dashboard() {
   const { colors } = useTheme();
   const navigate = useNavigate();
 
-  const [vendors, setVendors] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [subsDone, setSubsDone] = useState(false);
+  const [initialCache] = useState(() => readDashboardCache());
+  const [vendors, setVendors] = useState(() => initialCache?.vendors ?? []);
+  const [loading, setLoading] = useState(() => !initialCache);
+  const [refreshing, setRefreshing] = useState(() =>
+    Boolean(initialCache?.shouldRevalidate),
+  );
+  const [subsDone, setSubsDone] = useState(() =>
+    Boolean(initialCache?.subsDone),
+  );
 
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
@@ -321,220 +794,126 @@ export default function Dashboard() {
   const [dateFilter, setDateFilter] = useState("all");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+  const [page, setPage] = useState(1);
 
-  const [totalJobs, setTotalJobs] = useState(null);
-  const [totalBids, setTotalBids] = useState(null);
-  const [jobsLoading, setJobsLoading] = useState(true);
-  const [bidsLoading, setBidsLoading] = useState(true);
+  const [totalJobs, setTotalJobs] = useState(
+    () => initialCache?.totalJobs ?? null,
+  );
+  const [totalBids, setTotalBids] = useState(
+    () => initialCache?.totalBids ?? null,
+  );
+  const [jobsLoading, setJobsLoading] = useState(
+    () => initialCache?.totalJobs == null,
+  );
+  const [bidsLoading, setBidsLoading] = useState(
+    () => initialCache?.totalBids == null,
+  );
   const [vendorError, setVendorError] = useState(false);
+
+  const abortRef = useRef(null);
+  const deferredSearch = useDeferredValue(search);
+
+  const applyDashboardPatch = useCallback((patch) => {
+    if ("vendors" in patch) setVendors(patch.vendors);
+    if ("loading" in patch) setLoading(patch.loading);
+    if ("refreshing" in patch) setRefreshing(patch.refreshing);
+    if ("subsDone" in patch) setSubsDone(patch.subsDone);
+    if ("totalJobs" in patch) setTotalJobs(patch.totalJobs);
+    if ("totalBids" in patch) setTotalBids(patch.totalBids);
+    if ("jobsLoading" in patch) setJobsLoading(patch.jobsLoading);
+    if ("bidsLoading" in patch) setBidsLoading(patch.bidsLoading);
+    if ("vendorError" in patch) setVendorError(patch.vendorError);
+  }, []);
+
+  const startDashboardFetch = useCallback(
+    (silent = false) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const { signal } = controller;
+      loadDashboardData({
+        signal,
+        silent,
+        isCurrent: () => !signal.aborted && abortRef.current === controller,
+        onState: applyDashboardPatch,
+      });
+    },
+    [applyDashboardPatch],
+  );
+
+  const handleRefresh = useCallback(() => {
+    const hasVendors = vendors.length > 0;
+    setRefreshing(true);
+    setVendorError(false);
+    if (!hasVendors) {
+      setLoading(true);
+      setSubsDone(false);
+      setJobsLoading(true);
+      setBidsLoading(true);
+    }
+    startDashboardFetch(hasVendors);
+  }, [vendors.length, startDashboardFetch]);
+
+  useEffect(() => {
+    if (initialCache && !initialCache.shouldRevalidate) {
+      return () => abortRef.current?.abort();
+    }
+    startDashboardFetch(Boolean(initialCache));
+    return () => abortRef.current?.abort();
+  }, [initialCache, startDashboardFetch]);
 
   // ─── Stat card navigation ─────────────────────────────────────────────────
 
-  const handleStatClick = (action) => {
-    if (action === "jobs") {
-      navigate("/AllJobs");
-      return;
-    }
-
-    if (action === "bids") {
-      navigate("/AllBidsScreen");
-      return;
-    }
-
-    setSearch("");
-    setDateFilter("all");
-    setFilter(action || "all");
-
-    requestAnimationFrame(() => {
-      document.getElementById("vendor-directory")?.scrollIntoView({
-        behavior: "smooth",
-        block: "start",
-      });
-    });
-  };
-
-  // ─── Fetch vendors + subscription status ─────────────────────────────────
-
-  useEffect(() => {
-    let cancelled = false;
-
-    async function fetchVendors() {
-      let vendorsOnly = [];
-
-      try {
-        const res = await fetch(`${API_BASE_URL}getuser.php`);
-
-        if (!res.ok) {
-          throw new Error(`API error: ${res.status}`);
-        }
-
-        const data = await res.json();
-
-        // Support both API response formats:
-        // 1. { data: [...] }
-        // 2. [...]
-        const all = Array.isArray(data)
-          ? data
-          : Array.isArray(data?.data)
-            ? data.data
-            : null;
-        if (!all) throw new Error("Invalid vendor response");
-
-        // Support both nested and flat database records.
-        vendorsOnly = all
-          .filter((item) => {
-            const partner = item?.partner ?? item;
-
-            return (
-              String(partner?.user_role || "")
-                .trim()
-                .toLowerCase() === "vendor"
-            );
-          })
-          .map((item) => {
-            const partner = item?.partner ?? item;
-
-            return {
-              ...item,
-              partner,
-            };
-          });
-      } catch (err) {
-        console.error("Vendor fetch failed:", err);
-        if (!cancelled) {
-          setVendorError(true);
-          setLoading(false);
-          setSubsDone(true);
-        }
+  const handleStatClick = useCallback(
+    (action) => {
+      if (action === "jobs") {
+        navigate("/AllJobs");
         return;
       }
 
-      if (cancelled) return;
-
-      // Show vendor data immediately.
-      setVendors(
-        vendorsOnly.map((vendor) => ({
-          ...vendor,
-          subscription_status: "loading",
-        })),
-      );
-
-      setLoading(false);
-
-      // ─── Subscription checks ─────────────────────────────────────────────
-
-      const tasks = vendorsOnly.map((item) => async () => {
-        const userId = item.partner?.user_id;
-
-        if (!userId) {
-          return {
-            ...item,
-            subscription_status: "unknown",
-          };
-        }
-
-        try {
-          const subRes = await fetch(
-            `${BASE_URL2.replace(/\/$/, "")}/checkActiveSubscription/${userId}`,
-          );
-
-          if (!subRes.ok) throw new Error(`Subscription API: ${subRes.status}`);
-          const subData = await subRes.json();
-          if (typeof subData?.hasActiveSubscription !== "boolean")
-            throw new Error("Invalid subscription response");
-
-          return {
-            ...item,
-            subscription_status: subData?.hasActiveSubscription
-              ? "paid"
-              : "unpaid",
-            subscription_data: subData,
-          };
-        } catch {
-          return {
-            ...item,
-            subscription_status: "unknown",
-          };
-        }
-      });
-
-      const withSubs = await limitConcurrency(tasks, 8);
-
-      if (!cancelled) {
-        const validVendors = withSubs.filter(Boolean);
-
-        setVendors(validVendors);
-        setSubsDone(true);
+      if (action === "bids") {
+        navigate("/AllBidsScreen");
+        return;
       }
-    }
 
-    fetchVendors();
+      setSearch("");
+      setDateFilter("all");
+      setFilter(action || "all");
+      setPage(1);
 
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  // Independent job and bid counts.
-  useEffect(() => {
-    const controller = new AbortController();
-    const base = BASE_URL2.replace(/\/$/, "");
-    async function loadCount(path, field, setter, setBusy) {
-      try {
-        const res = await fetch(`${base}/${path}`, {
-          signal: controller.signal,
+      requestAnimationFrame(() => {
+        document.getElementById("vendor-directory")?.scrollIntoView({
+          behavior: "smooth",
+          block: "start",
         });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        const raw = data[field];
-        if (
-          data.success === false ||
-          raw == null ||
-          raw === "" ||
-          !Number.isSafeInteger(Number(raw)) ||
-          Number(raw) < 0
-        )
-          throw new Error("Invalid count");
-        if (!controller.signal.aborted) setter(Number(raw));
-      } catch (error) {
-        if (!controller.signal.aborted) {
-          console.error(path, error);
-          setter(null);
-        }
-      } finally {
-        if (!controller.signal.aborted) setBusy(false);
-      }
-    }
-    loadCount(
-      "getLocations?page=1&limit=1",
-      "total",
-      setTotalJobs,
-      setJobsLoading,
-    );
-    loadCount("getAllBidsForCRM", "count", setTotalBids, setBidsLoading);
-    return () => controller.abort();
-  }, []);
+      });
+    },
+    [navigate],
+  );
 
   // ─── Computed stats ───────────────────────────────────────────────────────
 
   const stats = useMemo(() => {
-    const kycVerified = vendors.filter(
-      (v) => kycValue(v.partner?.kycstatus) === 1,
-    ).length;
+    let kycVerified = 0;
+    let kycPending = 0;
+    let kycRejected = 0;
+    let paid = 0;
+    let unpaid = 0;
+    let unknownSubs = 0;
+    let joinedThisMonth = 0;
+    const currentMonth = getLocalDateString().slice(0, 7);
 
-    const kycPending = vendors.filter(
-      (v) => kycValue(v.partner?.kycstatus) === 0,
-    ).length;
+    for (const v of vendors) {
+      if (v._kycStatus === 1) kycVerified++;
+      else if (v._kycStatus === 0) kycPending++;
+      else if (v._kycStatus === 2) kycRejected++;
 
-    const kycRejected = vendors.filter(
-      (v) => kycValue(v.partner?.kycstatus) === 2,
-    ).length;
+      if (v.subscription_status === "paid") paid++;
+      else if (v.subscription_status === "unpaid") unpaid++;
+      else if (v.subscription_status === "unknown") unknownSubs++;
 
-    const paid = vendors.filter((v) => v.subscription_status === "paid").length;
-
-    const unpaid = vendors.filter(
-      (v) => v.subscription_status === "unpaid",
-    ).length;
+      if (v._createdDate?.slice(0, 7) === currentMonth) joinedThisMonth++;
+    }
 
     return [
       {
@@ -543,7 +922,7 @@ export default function Dashboard() {
         count: vendorError ? null : vendors.length,
         growth: vendorError
           ? "Unable to load"
-          : `+${vendors.filter((v) => getVendorCreatedDate(v)?.slice(0, 7) === getLocalDateString().slice(0, 7)).length} joined this month`,
+          : `+${joinedThisMonth} joined this month`,
         icon: Users,
         accentColor: colors.accentPrimary,
       },
@@ -575,7 +954,7 @@ export default function Dashboard() {
         title: "Paid Subscriptions",
         action: "paid",
         count: vendorError ? null : paid,
-        growth: `${vendors.filter((v) => v.subscription_status === "unknown").length} unknown`,
+        growth: `${unknownSubs} unknown`,
         icon: CreditCard,
         accentColor: colors.accentTertiary,
         subsLoading: !subsDone,
@@ -584,7 +963,7 @@ export default function Dashboard() {
         title: "Unpaid Subscriptions",
         action: "unpaid",
         count: vendorError ? null : unpaid,
-        growth: `${vendors.filter((v) => v.subscription_status === "unknown").length} unknown`,
+        growth: `${unknownSubs} unknown`,
         icon: XCircle,
         accentColor: colors.textMuted,
         subsLoading: !subsDone,
@@ -630,7 +1009,7 @@ export default function Dashboard() {
   // ─── Filtered + sorted vendors ────────────────────────────────────────────
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
 
     const todayDate = getLocalDateString(new Date());
     const currentMonth = todayDate.slice(0, 7);
@@ -644,96 +1023,66 @@ export default function Dashboard() {
 
     return vendors
       .filter((item) => {
-        const p = item.partner || {};
+        if (q && !item._searchText.includes(q)) return false;
 
-        // Search filter.
-        const matchSearch =
-          !q ||
-          String(p.fullname || "")
-            .toLowerCase()
-            .includes(q) ||
-          String(p.email || "")
-            .toLowerCase()
-            .includes(q) ||
-          String(p.city || "")
-            .toLowerCase()
-            .includes(q) ||
-          String(p.phone_number || "")
-            .toLowerCase()
-            .includes(q);
-
-        // KYC / subscription filter.
-        let matchFilter = true;
-
-        switch (filter) {
-          case "kyc":
-            matchFilter = kycValue(p.kycstatus) === 1;
-            break;
-
-          case "pending":
-            matchFilter = kycValue(p.kycstatus) === 0;
-            break;
-
-          case "rejected":
-            matchFilter = kycValue(p.kycstatus) === 2;
-            break;
-
-          case "paid":
-            matchFilter = item.subscription_status === "paid";
-            break;
-
-          case "unpaid":
-            matchFilter = item.subscription_status === "unpaid";
-            break;
-
-          default:
-            matchFilter = true;
-        }
-
-        // DATE-ONLY FILTER.
-        // Time is completely ignored.
-        const createdDate = getVendorCreatedDate(item);
-
-        let matchDate = true;
+        if (filter === "kyc" && item._kycStatus !== 1) return false;
+        if (filter === "pending" && item._kycStatus !== 0) return false;
+        if (filter === "rejected" && item._kycStatus !== 2) return false;
+        if (filter === "paid" && item.subscription_status !== "paid")
+          return false;
+        if (filter === "unpaid" && item.subscription_status !== "unpaid")
+          return false;
 
         if (dateFilter !== "all") {
-          if (!createdDate) {
-            matchDate = false;
-          } else {
-            switch (dateFilter) {
-              case "today":
-                matchDate = createdDate === todayDate;
-                break;
-
-              case "week":
-                matchDate =
-                  createdDate >= weekStartDate && createdDate <= todayDate;
-                break;
-
-              case "month":
-                matchDate = createdDate.slice(0, 7) === currentMonth;
-                break;
-
-              case "custom":
-                matchDate =
-                  (!dateFrom || createdDate >= dateFrom) &&
-                  (!dateTo || createdDate <= dateTo);
-                break;
-
-              default:
-                matchDate = true;
-            }
-          }
+          const createdDate = item._createdDate;
+          if (!createdDate) return false;
+          if (dateFilter === "today" && createdDate !== todayDate) return false;
+          if (
+            dateFilter === "week" &&
+            (createdDate < weekStartDate || createdDate > todayDate)
+          )
+            return false;
+          if (
+            dateFilter === "month" &&
+            createdDate.slice(0, 7) !== currentMonth
+          )
+            return false;
+          if (
+            dateFilter === "custom" &&
+            ((dateFrom && createdDate < dateFrom) ||
+              (dateTo && createdDate > dateTo))
+          )
+            return false;
         }
 
-        return matchSearch && matchFilter && matchDate;
+        return true;
       })
-      .sort((a, b) =>
-        String(a.partner?.fullname || "")
-          .toLowerCase()
-          .localeCompare(String(b.partner?.fullname || "").toLowerCase()),
-      );
-  }, [vendors, search, filter, dateFilter, dateFrom, dateTo]);
+      .sort((a, b) => a._sortName.localeCompare(b._sortName));
+  }, [vendors, deferredSearch, filter, dateFilter, dateFrom, dateTo]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / VENDORS_PER_PAGE));
+  const currentPage = Math.min(page, totalPages);
+  const startIndex = (currentPage - 1) * VENDORS_PER_PAGE;
+  const visibleVendors = useMemo(
+    () => filtered.slice(startIndex, startIndex + VENDORS_PER_PAGE),
+    [filtered, startIndex],
+  );
+  const paginationItems = useMemo(
+    () => getPaginationItems(currentPage, totalPages),
+    [currentPage, totalPages],
+  );
+
+  const handleOpenVendor = useCallback(
+    (userId) => navigate(`/Vendor/${userId}`),
+    [navigate],
+  );
+
+  const changePage = useCallback(
+    (nextPage) => {
+      setPage(Math.max(1, Math.min(nextPage, totalPages)));
+    },
+    [totalPages],
+  );
 
   // ─── Filter buttons ───────────────────────────────────────────────────────
 
@@ -764,33 +1113,57 @@ export default function Dashboard() {
         transition: "background 0.25s ease",
       }}
     >
+      <style>{`
+        @keyframes pulse { 0%,100% { opacity: .4 } 50% { opacity: .85 } }
+        @keyframes dashSpin { to { transform: rotate(360deg) } }
+      `}</style>
       <main className="flex-1 overflow-y-auto px-8 py-7">
         {/* Page Header */}
-        <div className="mb-8">
-          <h1
-            className="text-3xl font-bold tracking-tight"
-            style={{
-              color: colors.textPrimary,
-              letterSpacing: "-1px",
-            }}
-          >
-            Dashboard
-          </h1>
+        <div className="mb-8 flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h1
+              className="text-3xl font-bold tracking-tight"
+              style={{
+                color: colors.textPrimary,
+                letterSpacing: "-1px",
+              }}
+            >
+              Dashboard
+            </h1>
 
-          <p
-            className="mt-1 text-sm"
+            <p
+              className="mt-1 text-sm"
+              style={{
+                color: colors.textMuted,
+                fontFamily: "monospace",
+              }}
+            >
+              {HEADER_DATE_FORMATTER.format(new Date())}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleRefresh}
+            disabled={loading || refreshing}
+            className="inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer"
             style={{
-              color: colors.textMuted,
-              fontFamily: "monospace",
+              background: colors.accentIconBg,
+              color: colors.accentPrimary,
+              border: `1px solid ${colors.borderInput}`,
+              opacity: loading || refreshing ? 0.55 : 1,
             }}
           >
-            {new Date().toLocaleDateString("en-IN", {
-              weekday: "long",
-              year: "numeric",
-              month: "long",
-              day: "numeric",
-            })}
-          </p>
+            <RefreshCw
+              size={13}
+              style={{
+                animation: refreshing
+                  ? "dashSpin 0.8s linear infinite"
+                  : "none",
+              }}
+            />
+            {refreshing ? "Refreshing…" : "Refresh"}
+          </button>
         </div>
 
         {/* Stat Cards */}
@@ -817,7 +1190,7 @@ export default function Dashboard() {
         >
           {/* Table Header */}
           <div
-            className="flex items-center justify-between px-6 py-4"
+            className="flex flex-wrap items-center justify-between gap-3 px-6 py-4"
             style={{
               borderBottom: `1px solid ${colors.borderMid}`,
             }}
@@ -860,13 +1233,37 @@ export default function Dashboard() {
                 type="text"
                 placeholder="Search vendors…"
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setPage(1);
+                }}
                 className="bg-transparent border-none outline-none text-xs w-44"
                 style={{
                   color: colors.textPrimary,
                   fontFamily: "monospace",
                 }}
               />
+
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearch("");
+                    setPage(1);
+                  }}
+                  aria-label="Clear search"
+                  style={{
+                    background: "transparent",
+                    border: "none",
+                    color: colors.textMuted,
+                    cursor: "pointer",
+                    display: "flex",
+                    padding: 0,
+                  }}
+                >
+                  <X size={13} />
+                </button>
+              )}
             </div>
           </div>
 
@@ -881,7 +1278,10 @@ export default function Dashboard() {
               <button
                 key={f.key}
                 type="button"
-                onClick={() => setFilter(f.key)}
+                onClick={() => {
+                  setFilter(f.key);
+                  setPage(1);
+                }}
                 className="px-3 py-1 rounded-full text-[11px] font-semibold transition-all duration-150"
                 style={
                   filter === f.key
@@ -926,7 +1326,10 @@ export default function Dashboard() {
               <button
                 key={option.key}
                 type="button"
-                onClick={() => setDateFilter(option.key)}
+                onClick={() => {
+                  setDateFilter(option.key);
+                  setPage(1);
+                }}
                 className="rounded-full px-3 py-1 text-[11px] font-semibold"
                 style={{
                   background:
@@ -960,7 +1363,10 @@ export default function Dashboard() {
                   <input
                     type="date"
                     value={dateFrom}
-                    onChange={(e) => setDateFrom(e.target.value)}
+                    onChange={(e) => {
+                      setDateFrom(e.target.value);
+                      setPage(1);
+                    }}
                     className="rounded-lg px-2 py-1 text-xs"
                     style={{
                       background: colors.inputBg,
@@ -978,7 +1384,10 @@ export default function Dashboard() {
                   <input
                     type="date"
                     value={dateTo}
-                    onChange={(e) => setDateTo(e.target.value)}
+                    onChange={(e) => {
+                      setDateTo(e.target.value);
+                      setPage(1);
+                    }}
                     className="rounded-lg px-2 py-1 text-xs"
                     style={{
                       background: colors.inputBg,
@@ -1056,170 +1465,118 @@ export default function Dashboard() {
                     </td>
                   </tr>
                 ) : (
-                  filtered.map((item, index) => {
-                    const p = item.partner || {};
-                    const createdAt = getVendorCreatedAt(item);
-                    const createdDate = getVendorCreatedDate(item);
-
-                    // New badge: compare dates only.
-                    const todayDate = getLocalDateString();
-                    const cutoffDate = new Date();
-                    cutoffDate.setDate(cutoffDate.getDate() - 6);
-
-                    const cutoffDateString = getLocalDateString(cutoffDate);
-
-                    const isNewVendor =
-                      !!createdDate &&
-                      createdDate >= cutoffDateString &&
-                      createdDate <= todayDate;
-
-                    const kycStatus = kycValue(p.kycstatus);
-
-                    const kycType =
-                      kycStatus === 1
-                        ? "verified"
-                        : kycStatus === 2
-                          ? "rejected"
-                          : kycStatus === 0
-                            ? "pending"
-                            : "unknown";
-
-                    return (
-                      <tr
-                        key={p.user_id || index}
-                        onClick={() => navigate(`/Vendor/${p.user_id}`)}
-                        className="transition-colors duration-100"
-                        style={{
-                          borderBottom: `1px solid ${colors.borderRow}`,
-                          cursor: "pointer",
-                        }}
-                        onMouseEnter={(e) => {
-                          e.currentTarget.style.background = colors.rowHoverBg;
-                        }}
-                        onMouseLeave={(e) => {
-                          e.currentTarget.style.background = "transparent";
-                        }}
-                      >
-                        {/* Vendor */}
-                        <td className="px-6 py-4">
-                          <div className="flex items-center gap-3">
-                            <Avatar name={p.fullname} pic={p.profilepic} />
-
-                            <div>
-                              <p
-                                className="text-sm font-semibold"
-                                style={{ color: colors.textPrimary }}
-                              >
-                                {p.fullname || "—"}
-                              </p>
-
-                              <div className="flex flex-wrap items-center gap-2 mt-0.5">
-                                <p
-                                  className="text-xs"
-                                  style={{
-                                    color: colors.textMono,
-                                    fontFamily: "monospace",
-                                  }}
-                                >
-                                  {p.email || "—"}
-                                </p>
-
-                                {isNewVendor && (
-                                  <span
-                                    className="rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wide"
-                                    style={{
-                                      background: colors.accentBadgeBg,
-                                      color: colors.accentPrimary,
-                                      border: `1px solid ${colors.borderHover}`,
-                                      fontFamily: "monospace",
-                                    }}
-                                  >
-                                    New
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-                        </td>
-
-                        {/* Created At */}
-                        <td className="px-6 py-4 whitespace-nowrap">
-                          <span
-                            className="text-xs"
-                            style={{
-                              color: colors.textMono,
-                              fontFamily: "monospace",
-                            }}
-                          >
-                            {createdAt
-                              ? createdAt.toLocaleString("en-IN", {
-                                  dateStyle: "medium",
-                                  timeStyle: "short",
-                                })
-                              : "—"}
-                          </span>
-                        </td>
-
-                        {/* Business Name */}
-                        <td className="px-6 py-4">
-                          <span
-                            className="text-sm"
-                            style={{ color: colors.textSecondary }}
-                          >
-                            {p.businessname || "—"}
-                          </span>
-                        </td>
-
-                        {/* Location */}
-                        <td className="px-6 py-4">
-                          <span
-                            className="text-sm"
-                            style={{ color: colors.textSecondary }}
-                          >
-                            {[p.city, p.state].filter(Boolean).join(", ") ||
-                              "—"}
-                          </span>
-                        </td>
-
-                        {/* Phone */}
-                        <td className="px-6 py-4">
-                          <span
-                            className="text-xs"
-                            style={{
-                              color: colors.textPhone,
-                              fontFamily: "monospace",
-                            }}
-                          >
-                            {p.phone_number || "—"}
-                          </span>
-                        </td>
-
-                        {/* KYC */}
-                        <td className="px-6 py-4">
-                          <Chip type={kycType} />
-                        </td>
-
-                        {/* Subscription */}
-                        <td className="px-6 py-4">
-                          {item.subscription_status === "loading" ? (
-                            <div
-                              className="h-6 w-14 rounded-full"
-                              style={{
-                                background: colors.accentSkeletonBg,
-                                animation: "pulse 1.2s ease-in-out infinite",
-                              }}
-                            />
-                          ) : (
-                            <Chip type={item.subscription_status} />
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })
+                  visibleVendors.map((item) => (
+                    <VendorRow
+                      key={item._key}
+                      item={item}
+                      colors={colors}
+                      onOpen={handleOpenVendor}
+                    />
+                  ))
                 )}
               </tbody>
             </table>
           </div>
+
+          {/* Pagination */}
+          {!loading && filtered.length > 0 && (
+            <nav
+              aria-label="Vendor directory pagination"
+              className="flex flex-wrap items-center justify-between gap-3 px-6 py-3"
+              style={{
+                borderTop: `1px solid ${colors.borderMid}`,
+              }}
+            >
+              <span
+                className="text-xs"
+                style={{
+                  color: colors.textMuted,
+                  fontFamily: "monospace",
+                  fontVariantNumeric: "tabular-nums",
+                }}
+              >
+                Showing {startIndex + 1}–
+                {Math.min(startIndex + VENDORS_PER_PAGE, filtered.length)} of{" "}
+                {filtered.length} vendors · Page {currentPage} of {totalPages}
+              </span>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => changePage(currentPage - 1)}
+                  disabled={currentPage <= 1}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold"
+                  style={{
+                    background: colors.accentIconBg,
+                    color: colors.accentPrimary,
+                    border: `1px solid ${colors.borderInput}`,
+                    opacity: currentPage <= 1 ? 0.45 : 1,
+                    cursor: currentPage <= 1 ? "not-allowed" : "pointer",
+                  }}
+                >
+                  <ChevronLeft size={14} /> Previous
+                </button>
+
+                {paginationItems.map((item) =>
+                  typeof item === "number" ? (
+                    <button
+                      key={item}
+                      type="button"
+                      onClick={() => changePage(item)}
+                      aria-label={`Page ${item}`}
+                      aria-current={item === currentPage ? "page" : undefined}
+                      className="min-w-8 h-8 px-2 rounded-lg text-xs font-semibold"
+                      style={{
+                        background:
+                          item === currentPage
+                            ? colors.accentPrimary
+                            : colors.accentIconBg,
+                        color:
+                          item === currentPage
+                            ? colors.pageBg
+                            : colors.accentPrimary,
+                        border: `1px solid ${
+                          item === currentPage
+                            ? colors.accentPrimary
+                            : colors.borderInput
+                        }`,
+                        cursor: "pointer",
+                        fontVariantNumeric: "tabular-nums",
+                      }}
+                    >
+                      {item}
+                    </button>
+                  ) : (
+                    <span
+                      key={item}
+                      aria-hidden="true"
+                      className="px-1 text-xs"
+                      style={{ color: colors.textMuted }}
+                    >
+                      …
+                    </span>
+                  ),
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => changePage(currentPage + 1)}
+                  disabled={currentPage >= totalPages}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold"
+                  style={{
+                    background: colors.accentIconBg,
+                    color: colors.accentPrimary,
+                    border: `1px solid ${colors.borderInput}`,
+                    opacity: currentPage >= totalPages ? 0.45 : 1,
+                    cursor:
+                      currentPage >= totalPages ? "not-allowed" : "pointer",
+                  }}
+                >
+                  Next <ChevronRight size={14} />
+                </button>
+              </div>
+            </nav>
+          )}
         </div>
       </main>
     </div>

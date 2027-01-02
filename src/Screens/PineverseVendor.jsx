@@ -25,10 +25,6 @@ import { useAuth } from "../context/AuthContext";
 
 const API_URL = "https://pineapplebyele.com/pineverse-api/pineverse_vendor.php";
 
-// The server remains the source of truth for the opaque login token.
-// Check the protected, lightweight options endpoint while this screen is open.
-const SESSION_CHECK_INTERVAL_MS = 30_000;
-
 const isExpiredSession = (response, result) => {
   if (response.status === 401) return true;
   if (result?.success !== false) return false;
@@ -213,20 +209,20 @@ export default function PineverseVendor() {
   const authReady = ![auth.loading, auth.isLoading, auth.initializing].some(
     (value) => value === true,
   );
-  // The login API returns a 64-character opaque token.
-  // If AuthContext uses another storage key, update this mapping only.
+  // Prefer the 64-character opaque token format, with fallback to any active token.
+  const candidateTokens = [
+    auth.token,
+    user?.token,
+    user?.jwt_token,
+    localStorage.getItem("token"),
+    localStorage.getItem("jwt_token"),
+    sessionStorage.getItem("token"),
+    sessionStorage.getItem("jwt_token"),
+  ].filter((value) => typeof value === "string" && value.trim() !== "");
   const token =
-    [
-      auth.token,
-      user?.token,
-      user?.jwt_token,
-      localStorage.getItem("token"),
-      localStorage.getItem("jwt_token"),
-      sessionStorage.getItem("token"),
-      sessionStorage.getItem("jwt_token"),
-    ].find(
-      (value) => typeof value === "string" && /^[a-f0-9]{64}$/i.test(value),
-    ) || "";
+    candidateTokens.find((value) => /^[a-f0-9]{64}$/i.test(value)) ||
+    candidateTokens[0] ||
+    "";
   const apiHeaders = (json = false) => ({
     ...(json ? { "Content-Type": "application/json" } : {}),
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -286,6 +282,18 @@ export default function PineverseVendor() {
     // Multiple requests may fail together. Logout only once, and never let
     // a late response for an older token sign out a newer authenticated user.
     if (logoutStartedRef.current || activeTokenRef.current !== token) return;
+
+    // If another tab already replaced the token in localStorage, do not wipe it
+    // or force-logout this tab.
+    try {
+      const savedToken = localStorage.getItem("token");
+      if (savedToken && savedToken !== token) {
+        return;
+      }
+    } catch {
+      // Ignore storage read errors.
+    }
+
     logoutStartedRef.current = true;
 
     setVendors([]);
@@ -302,14 +310,6 @@ export default function PineverseVendor() {
     setUploadPopup(null);
 
     try {
-      // Reuse the existing AuthContext logout routine used by the sidebar.
-      // The server already considers this session invalid, so do not wait
-      // for a network logout to succeed before removing local access.
-      const logoutResult = auth.logout?.();
-      Promise.resolve(logoutResult).catch(() => {});
-    } catch {
-      // Continue with the local cleanup even if logout throws.
-    } finally {
       for (const getStorage of [
         () => window.localStorage,
         () => window.sessionStorage,
@@ -323,9 +323,7 @@ export default function PineverseVendor() {
           // A storage error must not prevent redirecting to login.
         }
       }
-
-      // Replace history and reload auth state. Preserve unrelated settings
-      // (for example theme) instead of clearing all browser storage.
+    } finally {
       window.location.replace("/login");
     }
   };
@@ -421,49 +419,6 @@ export default function PineverseVendor() {
 
   useEffect(() => {
     if (authReady) fetchVendors();
-  }, [token, authReady]);
-
-  // Detect backend expiry even when the vendor screen is idle.
-  // Recheck on focus/visibility because browsers may throttle background timers.
-  useEffect(() => {
-    if (!authReady || !token || logoutStartedRef.current) return;
-
-    let controller = null;
-    let disposed = false;
-
-    const checkSession = async () => {
-      if (disposed || controller || logoutStartedRef.current) return;
-      const checkController = new AbortController();
-      controller = checkController;
-
-      try {
-        await requestVendorApi(`${API_URL}?action=options`, {
-          headers: apiHeaders(),
-          signal: checkController.signal,
-        });
-      } catch {
-        // Offline, aborted or temporary server failures are not proof of expiry.
-        // Only a confirmed auth failure may automatically log out the user.
-      } finally {
-        if (controller === checkController) controller = null;
-      }
-    };
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") checkSession();
-    };
-
-    const timer = window.setInterval(checkSession, SESSION_CHECK_INTERVAL_MS);
-    window.addEventListener("focus", checkSession);
-    document.addEventListener("visibilitychange", onVisibilityChange);
-
-    return () => {
-      disposed = true;
-      window.clearInterval(timer);
-      window.removeEventListener("focus", checkSession);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-      controller?.abort();
-    };
   }, [token, authReady]);
 
   useEffect(() => {
