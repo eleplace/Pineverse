@@ -191,16 +191,10 @@ function prettyLabel(value) {
 }
 
 const JOBS_PER_PAGE = 10;
-const BACKGROUND_PAGE_SIZE = 100;
-const BACKGROUND_CONCURRENCY = 3;
 const MEMORY_CACHE_TTL = 2 * 60 * 1000;
-const STALE_REVALIDATE_MS = 30 * 1000;
-const SESSION_CACHE_KEY = "pineverse_all_jobs_v1";
-const SESSION_CACHE_MAX_ITEMS = 1200;
-const SESSION_CACHE_MAX_CHARS = 1_500_000;
 const BIDS_MODAL_CACHE_TTL = 60 * 1000;
 
-let jobsMemoryCache = null;
+let jobsPageCache = null;
 let modalBidsCache = null;
 
 function getAuthTokenKey() {
@@ -348,80 +342,34 @@ function mergeJobRecords(previous, next) {
   return [...map.values()].sort((a, b) => b.createdAtMs - a.createdAtMs);
 }
 
-function readJobsCache() {
+function readJobPageCache(pageNumber) {
   const tokenKey = getAuthTokenKey();
   const now = Date.now();
-  if (
-    jobsMemoryCache &&
-    jobsMemoryCache.tokenKey === tokenKey &&
-    now - jobsMemoryCache.ts <= MEMORY_CACHE_TTL
-  ) {
-    return {
-      records: jobsMemoryCache.records,
-      serverTotal: jobsMemoryCache.serverTotal,
-      shouldRevalidate: now - jobsMemoryCache.ts > STALE_REVALIDATE_MS,
-    };
-  }
-  try {
-    const raw = sessionStorage.getItem(SESSION_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (
-      !parsed ||
-      parsed.tokenKey !== tokenKey ||
-      !Array.isArray(parsed.rawJobs) ||
-      typeof parsed.ts !== "number" ||
-      !Number.isFinite(parsed.ts) ||
-      now < parsed.ts ||
-      now - parsed.ts > MEMORY_CACHE_TTL
-    ) {
-      return null;
-    }
-    const records = mergeJobRecords(
-      [],
-      parsed.rawJobs
-        .filter((job) => job && typeof job === "object" && !Array.isArray(job))
-        .map((job, index) => prepareJobRecord(job, index)),
-    );
-    jobsMemoryCache = {
-      tokenKey,
-      ts: parsed.ts,
-      records,
-      serverTotal: parsed.serverTotal ?? null,
-    };
-    return {
-      records,
-      serverTotal: parsed.serverTotal ?? null,
-      shouldRevalidate: true,
-    };
-  } catch {
+  if (!jobsPageCache || jobsPageCache.tokenKey !== tokenKey) {
     return null;
   }
+  const entry = jobsPageCache.pages.get(pageNumber);
+  if (!entry || now - entry.ts > MEMORY_CACHE_TTL) {
+    return null;
+  }
+  return entry;
 }
 
-function writeJobsCache(records, serverTotal = null) {
+function writeJobPageCache(pageNumber, { records, serverTotal, serverTotalPages }) {
   const tokenKey = getAuthTokenKey();
-  const ts = Date.now();
-  jobsMemoryCache = {
-    tokenKey,
-    ts,
+  if (!jobsPageCache || jobsPageCache.tokenKey !== tokenKey) {
+    jobsPageCache = { tokenKey, pages: new Map() };
+  }
+  jobsPageCache.pages.set(pageNumber, {
+    ts: Date.now(),
     records,
     serverTotal,
-  };
-  if (records.length === 0 || records.length > SESSION_CACHE_MAX_ITEMS) return;
-  try {
-    const payload = JSON.stringify({
-      tokenKey,
-      ts,
-      serverTotal,
-      rawJobs: records.map((record) => record.job),
-    });
-    if (payload.length <= SESSION_CACHE_MAX_CHARS) {
-      sessionStorage.setItem(SESSION_CACHE_KEY, payload);
-    }
-  } catch {
-    // Ignore storage quota or private-mode errors.
-  }
+    serverTotalPages,
+  });
+}
+
+function clearJobPageCache() {
+  jobsPageCache = null;
 }
 
 function pageCountFrom(result, limit) {
@@ -2068,137 +2016,46 @@ async function fetchJobsPage(pageNumber, limit, signal) {
   return result;
 }
 
-async function loadAllJobsProgressive({
+async function loadSingleJobsPage({
+  pageNumber,
   signal,
-  silent = false,
   isCurrent,
   onState,
 }) {
-  let initialLoaded = false;
   try {
-    // Show the first 10 jobs immediately instead of waiting for every page.
-    const firstPage = await fetchJobsPage(1, JOBS_PER_PAGE, signal);
+    const result = await fetchJobsPage(pageNumber, JOBS_PER_PAGE, signal);
     if (!isCurrent()) return;
 
-    let loadedRecords = mergeJobRecords(
+    const records = mergeJobRecords(
       [],
-      firstPage.data
+      result.data
         .filter((job) => job && typeof job === "object" && !Array.isArray(job))
         .map((job, index) => prepareJobRecord(job, index)),
     );
     const knownTotal = Number(
-      firstPage.total ?? firstPage.totalJobs ?? firstPage.totalCount,
+      result.total ?? result.totalJobs ?? result.totalCount,
     );
-    const initialTotal = Number.isFinite(knownTotal) ? knownTotal : null;
-    const hasMore =
-      firstPage.data.length <= JOBS_PER_PAGE &&
-      pageCountFrom(firstPage, JOBS_PER_PAGE) > 1;
+    const serverTotal = Number.isFinite(knownTotal)
+      ? knownTotal
+      : records.length;
+    const serverTotalPages = pageCountFrom(result, JOBS_PER_PAGE);
 
-    if (!hasMore) {
-      const finalTotal = initialTotal ?? loadedRecords.length;
-      writeJobsCache(loadedRecords, finalTotal);
-      onState({
-        jobs: loadedRecords,
-        serverTotal: finalTotal,
-        loading: false,
-        refreshing: false,
-        loadingMore: false,
-        error: null,
-      });
-      return;
-    }
+    writeJobPageCache(pageNumber, {
+      records,
+      serverTotal,
+      serverTotalPages,
+    });
 
-    initialLoaded = true;
     onState({
-      ...(initialTotal !== null ? { serverTotal: initialTotal } : {}),
-      ...(!silent
-        ? {
-            jobs: loadedRecords,
-            page: 1,
-            loading: false,
-            refreshing: false,
-          }
-        : {}),
-      loadingMore: true,
+      jobs: records,
+      serverTotal,
+      serverTotalPages,
       error: null,
-    });
-
-    // Start at page 1 with the larger page size to avoid skipping jobs 11-100.
-    const bulkFirst = await fetchJobsPage(1, BACKGROUND_PAGE_SIZE, signal);
-    if (!isCurrent()) return;
-
-    const bulkFirstRecords = mergeJobRecords(
-      [],
-      bulkFirst.data
-        .filter((job) => job && typeof job === "object" && !Array.isArray(job))
-        .map((job, index) => prepareJobRecord(job, index)),
-    );
-    loadedRecords =
-      bulkFirstRecords.length >= loadedRecords.length
-        ? bulkFirstRecords
-        : mergeJobRecords(loadedRecords, bulkFirstRecords);
-
-    const bulkTotalRaw = Number(
-      bulkFirst.total ?? bulkFirst.totalJobs ?? bulkFirst.totalCount,
-    );
-    const bulkKnownTotal = Number.isFinite(bulkTotalRaw)
-      ? bulkTotalRaw
-      : initialTotal;
-    onState({
-      ...(!silent ? { jobs: loadedRecords } : {}),
-      ...(bulkKnownTotal !== null ? { serverTotal: bulkKnownTotal } : {}),
-    });
-
-    const effectiveLimit = Math.max(
-      1,
-      Number(bulkFirst.limit) || bulkFirst.data.length || BACKGROUND_PAGE_SIZE,
-    );
-    const bulkPageCount = pageCountFrom(bulkFirst, effectiveLimit);
-
-    for (
-      let start = 2;
-      start <= bulkPageCount;
-      start += BACKGROUND_CONCURRENCY
-    ) {
-      const end = Math.min(start + BACKGROUND_CONCURRENCY - 1, bulkPageCount);
-      const pages = await Promise.all(
-        Array.from({ length: end - start + 1 }, (_, index) =>
-          fetchJobsPage(start + index, BACKGROUND_PAGE_SIZE, signal),
-        ),
-      );
-      if (!isCurrent()) return;
-
-      const batchRecords = [];
-      let runningOffset = loadedRecords.length;
-      for (const pageResult of pages) {
-        for (const job of pageResult.data) {
-          if (job && typeof job === "object" && !Array.isArray(job)) {
-            batchRecords.push(prepareJobRecord(job, runningOffset++));
-          }
-        }
-      }
-      if (batchRecords.length === 0) break;
-      loadedRecords = mergeJobRecords(loadedRecords, batchRecords);
-      if (!silent) onState({ jobs: loadedRecords });
-    }
-
-    if (!isCurrent()) return;
-    const finalTotal =
-      bulkKnownTotal !== null
-        ? Math.max(bulkKnownTotal, loadedRecords.length)
-        : loadedRecords.length;
-    writeJobsCache(loadedRecords, finalTotal);
-    onState({
-      ...(silent ? { jobs: loadedRecords } : {}),
-      serverTotal: finalTotal,
     });
   } catch (e) {
     if (isCurrent() && e?.name !== "AbortError") {
       onState({
-        error:
-          initialLoaded && !silent
-            ? `Some additional jobs could not be loaded. Showing available jobs. ${e.message || ""}`
-            : e.message || "Could not load jobs.",
+        error: e.message || "Could not load jobs.",
       });
     }
   } finally {
@@ -2206,7 +2063,6 @@ async function loadAllJobsProgressive({
       onState({
         loading: false,
         refreshing: false,
-        loadingMore: false,
       });
     }
   }
@@ -2215,12 +2071,10 @@ async function loadAllJobsProgressive({
 // ── Main ──────────────────────────────────────────────────────────────────────
 export default function JobsScreen() {
   const { colors, isDark } = useTheme();
-  const [initialSnapshot] = useState(() => readJobsCache());
-  const [jobs, setJobs] = useState(() => initialSnapshot?.records ?? []);
-  const [loading, setLoading] = useState(() => !initialSnapshot);
-  const [refreshing, setRefreshing] = useState(() =>
-    Boolean(initialSnapshot?.shouldRevalidate),
-  );
+  const [initialPageCache] = useState(() => readJobPageCache(1));
+  const [jobs, setJobs] = useState(() => initialPageCache?.records ?? []);
+  const [loading, setLoading] = useState(() => !initialPageCache);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
   const [search, setSearch] = useState("");
   const [activeFilter, setActiveFilter] = useState("all");
@@ -2228,11 +2082,13 @@ export default function JobsScreen() {
   const [dateFilter, setDateFilter] = useState("all");
   const [customMonth, setCustomMonth] = useState(currentMonthInputValue);
   const [cityFilter, setCityFilter] = useState("");
-  const [bidFilter, setBidFilter] = useState("withBids");
+  const [bidFilter, setBidFilter] = useState("all");
   const [page, setPage] = useState(1);
-  const [loadingMore, setLoadingMore] = useState(false);
   const [serverTotal, setServerTotal] = useState(
-    () => initialSnapshot?.serverTotal ?? null,
+    () => initialPageCache?.serverTotal ?? null,
+  );
+  const [serverTotalPages, setServerTotalPages] = useState(
+    () => initialPageCache?.serverTotalPages ?? 1,
   );
   const [selectedJob, setSelectedJob] = useState(null);
   const requestRef = useRef(null);
@@ -2243,22 +2099,21 @@ export default function JobsScreen() {
   const applyFetchState = useCallback((patch) => {
     if ("jobs" in patch) setJobs(patch.jobs);
     if ("serverTotal" in patch) setServerTotal(patch.serverTotal);
-    if ("page" in patch) setPage(patch.page);
+    if ("serverTotalPages" in patch) setServerTotalPages(patch.serverTotalPages);
     if ("loading" in patch) setLoading(patch.loading);
     if ("refreshing" in patch) setRefreshing(patch.refreshing);
-    if ("loadingMore" in patch) setLoadingMore(patch.loadingMore);
     if ("error" in patch) setError(patch.error);
   }, []);
 
-  const startFetch = useCallback(
-    (silent = false) => {
+  const fetchPageForView = useCallback(
+    (targetPage) => {
       requestRef.current?.abort();
       const controller = new AbortController();
       requestRef.current = controller;
       const { signal } = controller;
-      loadAllJobsProgressive({
+      loadSingleJobsPage({
+        pageNumber: targetPage,
         signal,
-        silent,
         isCurrent: () => !signal.aborted && requestRef.current === controller,
         onState: applyFetchState,
       });
@@ -2267,29 +2122,28 @@ export default function JobsScreen() {
   );
 
   const loadJobs = useCallback(
-    (silent = false) => {
+    (silent = false, targetPage = page) => {
+      clearJobPageCache();
       modalBidsCache = null;
       setLoading(!silent);
       setRefreshing(silent);
-      setLoadingMore(false);
       setError(null);
-      if (!silent) setPage(1);
-      startFetch(silent);
+      fetchPageForView(targetPage);
     },
-    [startFetch],
+    [page, fetchPageForView],
   );
 
   useEffect(() => {
-    if (initialSnapshot && !initialSnapshot.shouldRevalidate) {
+    if (initialPageCache) {
       return () => requestRef.current?.abort();
     }
-    startFetch(Boolean(initialSnapshot));
+    fetchPageForView(1);
     return () => requestRef.current?.abort();
-  }, [initialSnapshot, startFetch]);
+  }, [initialPageCache, fetchPageForView]);
 
   const cityOptions = useMemo(() => cityOptionsFromRecords(jobs), [jobs]);
 
-  // Apply city, bid, date and search filters before paging.
+  // Apply city, bid, date and search filters on the loaded page's jobs.
   const baseFilteredJobs = useMemo(() => {
     const searchNorm = norm(deferredSearch);
     const cityNorm = norm(deferredCity);
@@ -2322,12 +2176,19 @@ export default function JobsScreen() {
     );
   }, [baseFilteredJobs, activeStat]);
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / JOBS_PER_PAGE));
+  const isClientSliceOnly =
+    serverTotalPages <= 1 && jobs.length > JOBS_PER_PAGE;
+  const totalPages = isClientSliceOnly
+    ? Math.max(1, Math.ceil(filtered.length / JOBS_PER_PAGE))
+    : Math.max(1, serverTotalPages);
   const currentPage = Math.min(page, totalPages);
   const startIndex = (currentPage - 1) * JOBS_PER_PAGE;
   const visibleJobs = useMemo(
-    () => filtered.slice(startIndex, startIndex + JOBS_PER_PAGE),
-    [filtered, startIndex],
+    () =>
+      isClientSliceOnly
+        ? filtered.slice(startIndex, startIndex + JOBS_PER_PAGE)
+        : filtered,
+    [isClientSliceOnly, filtered, startIndex],
   );
   const paginationItems = useMemo(
     () => getPaginationItems(currentPage, totalPages),
@@ -2337,14 +2198,44 @@ export default function JobsScreen() {
   const hasCustomFilters =
     Boolean(search.trim()) ||
     Boolean(cityFilter.trim()) ||
-    bidFilter !== "withBids" ||
+    bidFilter !== "all" ||
     dateFilter !== "all" ||
     activeFilter !== "all" ||
     activeStat !== "all";
 
+  const totalJobsCount = isClientSliceOnly
+    ? filtered.length
+    : (serverTotal ?? jobs.length);
+  const rangeStart =
+    totalJobsCount === 0 || visibleJobs.length === 0 ? 0 : startIndex + 1;
+  const rangeEnd =
+    visibleJobs.length === 0
+      ? 0
+      : Math.min(startIndex + visibleJobs.length, totalJobsCount || startIndex + visibleJobs.length);
+
   const changePage = useCallback(
     (nextPage) => {
-      setPage(Math.max(1, Math.min(nextPage, totalPages)));
+      const clamped = Math.max(1, Math.min(nextPage, totalPages));
+      setPage(clamped);
+
+      if (!isClientSliceOnly) {
+        const cached = readJobPageCache(clamped);
+        if (cached) {
+          requestRef.current?.abort();
+          setJobs(cached.records);
+          setServerTotal(cached.serverTotal);
+          setServerTotalPages(cached.serverTotalPages);
+          setLoading(false);
+          setRefreshing(false);
+          setError(null);
+        } else {
+          setLoading(true);
+          setRefreshing(false);
+          setError(null);
+          fetchPageForView(clamped);
+        }
+      }
+
       const top = listTopRef.current?.getBoundingClientRect().top ?? 0;
       if (top < 0) {
         listTopRef.current.scrollIntoView({
@@ -2353,18 +2244,18 @@ export default function JobsScreen() {
         });
       }
     },
-    [totalPages],
+    [totalPages, isClientSliceOnly, fetchPageForView],
   );
 
   const resetFilters = () => {
     setSearch("");
     setCityFilter("");
-    setBidFilter("withBids");
+    setBidFilter("all");
     setDateFilter("all");
     setCustomMonth(currentMonthInputValue());
     setActiveFilter("all");
     setActiveStat("all");
-    setPage(1);
+    if (isClientSliceOnly) setPage(1);
   };
 
   const handleStatSelect = useCallback(
@@ -2486,21 +2377,18 @@ export default function JobsScreen() {
                 fontVariantNumeric: "tabular-nums",
               }}
             >
-              Showing {filtered.length ? startIndex + 1 : 0}–
-              {Math.min(startIndex + JOBS_PER_PAGE, filtered.length)} of{" "}
-              {filtered.length} matching{" "}
-              {filtered.length === 1 ? "job" : "jobs"}
-              {loadingMore &&
-                (serverTotal !== null && serverTotal > jobs.length
-                  ? ` · Loading (${jobs.length}/${serverTotal})…`
-                  : " · Loading more…")}
+              {loading && jobs.length === 0
+                ? "Loading jobs…"
+                : hasCustomFilters && !isClientSliceOnly
+                  ? `${visibleJobs.length} matching on page ${currentPage} · ${totalJobsCount} total jobs`
+                  : `Showing ${rangeStart}–${rangeEnd} of ${totalJobsCount} ${totalJobsCount === 1 ? "job" : "jobs"} · Page ${currentPage} of ${totalPages}`}
             </p>
           </div>
         </div>
 
         <button
           type="button"
-          onClick={() => loadJobs(jobs.length > 0)}
+          onClick={() => loadJobs(jobs.length > 0, currentPage)}
           disabled={loading || refreshing}
           style={{
             display: "inline-flex",
@@ -2924,37 +2812,6 @@ export default function JobsScreen() {
         </div>
       </section>
 
-      {loadingMore && !loading && (
-        <div
-          role="status"
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            marginBottom: 12,
-            padding: "9px 12px",
-            color: colors.textMuted,
-            background: colors.cardBg,
-            border: `1px solid ${colors.borderSubtle}`,
-            borderRadius: 10,
-            fontSize: 12,
-          }}
-        >
-          <RefreshCw
-            size={13}
-            style={{
-              animation: "spin 0.8s linear infinite",
-              color: colors.accentPrimary,
-            }}
-          />
-          Loading remaining jobs in background · {jobs.length}
-          {serverTotal !== null ? ` / ${serverTotal}` : ""} loaded
-          <span style={{ marginLeft: "auto", fontSize: 11 }}>
-            Filters update as jobs arrive.
-          </span>
-        </div>
-      )}
-
       {/* Error */}
       {error && !loading && (
         <div
@@ -3046,7 +2903,7 @@ export default function JobsScreen() {
                 margin: 0,
               }}
             >
-              {loadingMore ? "Finding matching jobs…" : "No matching jobs found"}
+              No matching jobs found
             </p>
             <p
               style={{
@@ -3055,11 +2912,9 @@ export default function JobsScreen() {
                 margin: 0,
               }}
             >
-              {loadingMore
-                ? "More jobs are loading in the background."
-                : "Try adjusting your search, city, or status filters."}
+              Try adjusting your search, city, or status filters.
             </p>
-            {hasCustomFilters && !loadingMore && (
+            {hasCustomFilters && (
               <button
                 type="button"
                 onClick={resetFilters}
@@ -3094,7 +2949,7 @@ export default function JobsScreen() {
         )}
       </div>
 
-      {!loading && filtered.length > 0 && (
+      {(totalPages > 1 || (!loading && visibleJobs.length > 0)) && (
         <nav
           aria-label="Jobs pagination"
           style={{
@@ -3117,11 +2972,9 @@ export default function JobsScreen() {
               fontVariantNumeric: "tabular-nums",
             }}
           >
-            Showing {startIndex + 1}–
-            {Math.min(startIndex + JOBS_PER_PAGE, filtered.length)} of{" "}
-            {filtered.length} {filtered.length === 1 ? "job" : "jobs"} · Page{" "}
-            {currentPage} of {totalPages}
-            {loadingMore ? " (loading more…)" : ""}
+            {hasCustomFilters && !isClientSliceOnly
+              ? `Showing ${visibleJobs.length} matching on page ${currentPage} of ${totalPages} (${totalJobsCount} total)`
+              : `Showing ${rangeStart}–${rangeEnd} of ${totalJobsCount} ${totalJobsCount === 1 ? "job" : "jobs"} · Page ${currentPage} of ${totalPages}`}
           </span>
           <div
             style={{
@@ -3134,11 +2987,11 @@ export default function JobsScreen() {
             <button
               type="button"
               onClick={() => changePage(currentPage - 1)}
-              disabled={currentPage <= 1}
+              disabled={loading || currentPage <= 1}
               aria-label="Previous page"
               style={{
                 ...pageButtonBase,
-                opacity: currentPage <= 1 ? 0.45 : 1,
+                opacity: loading || currentPage <= 1 ? 0.45 : 1,
               }}
             >
               <ChevronLeft size={14} /> Previous
@@ -3149,6 +3002,7 @@ export default function JobsScreen() {
                 <button
                   key={item}
                   type="button"
+                  disabled={loading}
                   onClick={() => changePage(item)}
                   aria-label={`Page ${item}`}
                   aria-current={item === currentPage ? "page" : undefined}
@@ -3168,6 +3022,7 @@ export default function JobsScreen() {
                       item === currentPage
                         ? colors.accentPrimary
                         : colors.borderInput,
+                    opacity: loading && item !== currentPage ? 0.6 : 1,
                   }}
                 >
                   {item}
@@ -3191,11 +3046,11 @@ export default function JobsScreen() {
             <button
               type="button"
               onClick={() => changePage(currentPage + 1)}
-              disabled={currentPage >= totalPages}
+              disabled={loading || currentPage >= totalPages}
               aria-label="Next page"
               style={{
                 ...pageButtonBase,
-                opacity: currentPage >= totalPages ? 0.45 : 1,
+                opacity: loading || currentPage >= totalPages ? 0.45 : 1,
               }}
             >
               Next <ChevronRight size={14} />
